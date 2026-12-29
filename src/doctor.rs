@@ -457,21 +457,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fake_program(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fake");
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (dir, path)
+    fn shell_probe(body: &str, timeout: Duration) -> Option<(bool, String)> {
+        // A parallel fork can inherit a newly written script's open writer
+        // and transiently prevent exec on Linux. Use the installed shell.
+        run_capture(std::path::Path::new("/bin/sh"), &["-c", body], timeout, &[])
     }
 
     #[cfg(unix)]
     #[test]
     fn grandchild_holding_pipe_cannot_block_past_timeout() {
-        let (_dir, program) = fake_program("#!/bin/sh\nsleep 5 &\necho done\n");
         let started = Instant::now();
-        let _ = run_capture(&program, &[], Duration::from_millis(300), &[]);
+        let _ = shell_probe("sleep 5 &\necho done\n", Duration::from_millis(300));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
@@ -482,10 +478,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn verbose_child_output_is_drained_past_the_cap() {
-        let (_dir, program) = fake_program(
-            "#!/bin/sh\nprintf 'codex-fake 1.0\\n'\nhead -c 512000 /dev/zero | tr '\\0' 'x'\nprintf '\\n'\n",
-        );
-        let (ok, out) = run_capture(&program, &[], Duration::from_secs(5), &[]).unwrap();
+        let (ok, out) = shell_probe(
+            "printf 'codex-fake 1.0\\n'\nhead -c 512000 /dev/zero | tr '\\0' 'x'\nprintf '\\n'\n",
+            Duration::from_secs(5),
+        )
+        .expect("verbose shell probe must complete before its deadline");
         assert!(ok, "exit status must survive >128KB of output");
         assert!(out.len() <= 65_537, "retained output capped: {}", out.len());
         assert_eq!(first_line(&out), Some("codex-fake 1.0".to_owned()));
