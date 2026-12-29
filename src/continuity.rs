@@ -328,6 +328,9 @@ impl Limit {
 pub struct Turn {
     enabled: bool,
     next: Option<String>,
+    // A self-contained script prompt can be literal text, even when the
+    // user's text happens to be valid JSON. Never parse it as a handoff.
+    pub literal_task: bool,
     // Reuse the exact message already disclosed to the MCP recipient. Never
     // reconstruct it from the primary's richer input after a switch.
     pub mcp_handoff: Option<Value>,
@@ -395,6 +398,7 @@ impl Turn {
         let pooled_auto = target == "@auto" && agent.is_some_and(|a| a.model.starts_with('@'));
         Self {
             enabled: pooled_auto || ordinary && !(target == "@auto" && fixed),
+            literal_task: false,
             pooled_auto,
             pooled_context: pooled_auto && ordinary,
             fixed,
@@ -460,7 +464,11 @@ impl Turn {
             .last()
             .and_then(|v| v["content"].as_str())
             .context("Missing worker request")?;
-        let mut data: Value = serde_json::from_str(content)?;
+        let mut data: Value = if self.literal_task {
+            json!({"task":content})
+        } else {
+            serde_json::from_str(content)?
+        };
         if let Some(request) = data.as_object_mut() {
             request.remove("your_prior_task");
             if request.remove("review_topics").is_some() {
@@ -608,10 +616,12 @@ impl Session {
                 .map(|m| m.agent.model.as_str());
         }
         if let Some(active) = native::Adapter::from_model(&state.model) {
-            return native::Adapter::installed()
-                .iter()
+            if !matches!(active, native::Adapter::Codex | native::Adapter::Claude) {
+                return None;
+            }
+            return native::Adapter::automatic()
                 .find(|other| other.id() != active.id() && available(other.id()))
-                .map(|other| state.settings.preferred(*other));
+                .map(|other| state.settings.preferred(other));
         }
         // Keep server workloads on their configured endpoint. Never enumerate
         // the server, guess a model ID, or copy a local server task to a CLI.

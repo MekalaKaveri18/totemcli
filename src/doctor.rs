@@ -245,7 +245,16 @@ pub fn run() -> bool {
 
     lines.push(String::new());
     lines.push("Isolated verifier".to_owned());
+    if crate::provider::setting("TOTEMCLI_VERIFY_IMAGE").is_some() {
+        lines.push("  [info] Local Docker image configured for Python and node:test. Run --check to verify it.".to_owned());
+    }
     if cfg!(target_os = "macos") {
+        lines.push(if find_on_path("node").is_some() {
+            "  [info] node      · found on PATH, node:test requires Node.js 24+".to_owned()
+        } else {
+            "  [info] node      · unavailable, optional for JavaScript and TypeScript checks"
+                .to_owned()
+        });
         let sandbox = Path::new("/usr/bin/sandbox-exec");
         if is_executable(sandbox) {
             lines.push(
@@ -300,7 +309,7 @@ pub fn run() -> bool {
             );
         }
     } else {
-        lines.push("  [info] Isolated test execution is available only on macOS.".to_owned());
+        lines.push("  [info] Native checks run only on macOS. For isolated Python or node:test checks, set TOTEMCLI_VERIFY_IMAGE to a local Docker image ID.".to_owned());
     }
 
     lines.push(String::new());

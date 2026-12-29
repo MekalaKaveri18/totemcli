@@ -1,5 +1,5 @@
 //! Local, bounded test-first discovery. No repository code runs while planning.
-use super::Source;
+use super::{Source, javascript};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -60,6 +60,7 @@ fn entry(path: &str) -> bool {
         || name.starts_with("check_")
         || name.ends_with("_test")
         || name.ends_with("_tests")
+        || javascript::supported(path) && (name.ends_with(".test") || name.ends_with(".spec"))
         || path.ends_with("/lib.rs")
         || path == "lib.rs"
 }
@@ -69,13 +70,30 @@ pub fn read_only(path: &str) -> bool {
         || path.ends_with("__init__.py")
         || path.ends_with("/mod.rs")
         || path == "mod.rs"
-        || path.split('/').any(|part| matches!(part, "test" | "tests"))
+        || [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
+        || path
+            .split('/')
+            .any(|part| matches!(part, "test" | "tests" | "__tests__"))
+}
+
+fn supported(path: &str) -> bool {
+    path.ends_with(".py") || path.ends_with(".rs") || javascript::supported(path)
+}
+
+pub fn mentions_source(text: &str) -> bool {
+    text.contains(".py")
+        || text.contains(".rs")
+        || javascript::EXTENSIONS
+            .iter()
+            .any(|ext| text.contains(&format!(".{ext}")))
 }
 
 fn eligible(path: &str) -> bool {
     super::allowed(path)
         && path.chars().all(crate::provider::visible)
-        && (path.ends_with(".py") || path.ends_with(".rs"))
+        && supported(path)
         && !path.split('/').any(|part| {
             matches!(
                 part,
@@ -118,7 +136,7 @@ pub fn source_names(text: &str) -> impl Iterator<Item = &str> {
                 .trim_matches(['`', '"', '\'']);
             word.strip_prefix("./").unwrap_or(word)
         })
-        .filter(|word| word.ends_with(".py") || word.ends_with(".rs"))
+        .filter(|word| supported(word))
 }
 
 pub fn one_source(text: &str) -> Option<&str> {
@@ -227,6 +245,21 @@ fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<Strin
     let here = Path::new(&file.path);
     let parent = here.parent().unwrap();
     let mut edges = BTreeSet::new();
+    if javascript::supported(&file.path) {
+        javascript::imports(
+            &file.text,
+            parent,
+            |path| path.to_str().is_some_and(|s| eligible(s) && known(s)),
+            |path| {
+                if let Some(name) = path.to_str()
+                    && name != file.path
+                {
+                    edges.insert(name.to_owned());
+                }
+            },
+        );
+        return edges;
+    }
     let mut add = |base: &Path, name: &str| {
         if let Some(path) = base.join(name).to_str()
             && eligible(path)
@@ -283,7 +316,10 @@ fn score(name: &str, body: &str, terms: &BTreeSet<String>) -> usize {
                 12
             } else if path.contains(t) {
                 7
-            } else if text.contains(&format!("def {t}")) || text.contains(&format!("fn {t}")) {
+            } else if ["def ", "fn ", "function ", "const ", "class "]
+                .iter()
+                .any(|prefix| text.contains(&format!("{prefix}{t}")))
+            {
                 5
             } else if text.contains(t) {
                 1
@@ -339,6 +375,8 @@ pub async fn discover_target(
                         | "from"
                         | "python"
                         | "rust"
+                        | "javascript"
+                        | "typescript"
                 )
         })
         .take(16)
@@ -422,7 +460,7 @@ pub async fn discover_target(
         });
     }
     let (_, target, ids) = best.context(
-        "No linked regression found. Name a tracked Python or Rust test, or use /open and /test.",
+        "No linked regression found. Name a tracked Python, Rust, JavaScript or TypeScript test, or use /open and /test.",
     )?;
     ensure!(
         !tie,
@@ -460,6 +498,7 @@ pub async fn discover_target(
 async fn inventory(root: &Path, guards: &[String]) -> Result<BTreeSet<String>> {
     let mut git = Command::new("git")
         .args(["ls-files", "-z", "--cached", "--", "*.rs", "*.py"])
+        .args(javascript::EXTENSIONS.iter().map(|ext| format!("*.{ext}")))
         .current_dir(root)
         .kill_on_drop(true)
         .stdin(Stdio::null())

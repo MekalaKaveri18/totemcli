@@ -370,7 +370,7 @@ pub fn new_source(task: &str) -> Result<Option<&str>> {
     };
     take(&mut rest, &["a", "the"]);
     let new = take(&mut rest, &["new"]).is_some();
-    take(&mut rest, &["python", "rust"]);
+    take(&mut rest, &["python", "rust", "javascript", "typescript"]);
     take(&mut rest, &["source"]);
     let file = take(&mut rest, &["file", "script", "module"]).is_some();
     if !file && !new && !verb.eq_ignore_ascii_case("create") {
@@ -386,7 +386,7 @@ pub fn new_source(task: &str) -> Result<Option<&str>> {
     }
     ensure!(
         path.is_some() && path == crate::workspace::plan::one_source(task),
-        "Name one new Python or Rust source, or use /create PATH first."
+        "Name one new Python, Rust, JavaScript or TypeScript source, or use /create PATH first."
     );
     Ok(path)
 }
@@ -980,9 +980,6 @@ impl Session {
         let mut patches = Vec::new();
         let mut failed = 0;
         let mut stopped = 0;
-        if edit {
-            self.alternatives.clear();
-        }
         let session = &*self;
         let count = workers.len();
         if session.interactive && !totemcli::styled() {
@@ -1115,16 +1112,14 @@ impl Session {
                     .all(|(_, p)| p.preview() == patches[0].1.preview())
             {
                 let (_, patch) = patches.remove(0);
+                self.state.alternatives.clear();
                 patch.show();
                 self.state.proposal = Some(patch);
-            } else if self.interactive {
-                for (name, patch) in &patches {
-                    println!("  {} · /pick {name} to review", self.jobs.title(name));
-                    patch.show();
-                }
-                self.alternatives = patches;
-                bail!("No automatic selection. Use /pick NAME to review one proposal.");
             } else {
+                self.retain_candidates(patches)?;
+                if self.interactive {
+                    bail!("No automatic selection. Use /pick NAME to review one proposal.");
+                }
                 bail!("No consensus. Run with a specific agent to review one proposal.");
             }
         }

@@ -2,14 +2,29 @@ use crate::{computer::task::Call, continuity::Limit, native::Adapter, terminal::
 pub mod connection;
 pub mod pool;
 mod tunnel;
+mod wire;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, env, io::IsTerminal, sync::LazyLock, time::Duration};
 pub use tunnel::serve;
+use wire::Wire;
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
+
+// An explicit provider output budget stop is distinct from lost connections,
+// refusals, usage limits and missing completion markers.
+#[derive(Debug)]
+pub(crate) struct OutputCutoff;
+
+impl std::fmt::Display for OutputCutoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Model reached its output limit. The incomplete answer was discarded.")
+    }
+}
+
+impl std::error::Error for OutputCutoff {}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Output {
@@ -153,6 +168,16 @@ impl Provider {
                 })
             })
             .transpose()?;
+        Ok(Self {
+            base,
+            router,
+            keyless: false,
+            ..Self::offline()
+        })
+    }
+
+    /// A scoped, model-free stdio server has no use for provider settings.
+    pub fn offline() -> Self {
         let http: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
             Client::builder()
                 .no_proxy()
@@ -162,15 +187,15 @@ impl Provider {
                 .timeout(Duration::from_secs(1800))
                 .build()
         });
-        Ok(Self {
+        Self {
             http,
-            base,
+            base: String::new(),
             pool: pool::Pool::default(),
-            keyless: false,
+            keyless: true,
             connection: None,
-            router,
+            router: None,
             tunnel: None,
-        })
+        }
     }
 
     pub fn lazy_aws(&mut self) -> Result<()> {
@@ -188,6 +213,7 @@ impl Provider {
     }
 
     async fn request(&self, url: &str, key: &str, body: Option<Vec<u8>>) -> Result<Response> {
+        ensure!(!self.base.is_empty(), "HTTP is disabled in offline mode");
         let http = self
             .http
             .as_ref()
@@ -199,21 +225,22 @@ impl Provider {
                 .body(data),
             None => http.get(url),
         };
-        if key == "TOTEMCLI_API_KEY" && self.connected() {
+        let path = url.strip_prefix(&self.base);
+        let messages = key == "TOTEMCLI_API_KEY"
+            && (path == Some("/messages")
+                || (self.base == "https://api.anthropic.com/v1" && path == Some("/models")));
+        if messages {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+        let token = if key == "TOTEMCLI_API_KEY" && self.connected() {
             ensure!(
-                url.strip_prefix(&self.base)
-                    .is_some_and(|path| matches!(path, "/models" | "/chat/completions" | "/key")),
+                matches!(
+                    path,
+                    Some("/models" | "/chat/completions" | "/responses" | "/messages" | "/key")
+                ),
                 "Unexpected API destination"
             );
-            if self.base == "https://api.anthropic.com/v1" && url.ends_with("/models") {
-                let mut key = reqwest::header::HeaderValue::from_str(self.token()?)?;
-                key.set_sensitive(true);
-                req = req
-                    .header("anthropic-version", "2023-06-01")
-                    .header("x-api-key", key);
-            } else {
-                req = req.bearer_auth(self.token()?);
-            }
+            Some(Cow::Borrowed(self.token()?))
         } else if !self.keyless
             && let Some(token) = config(key)
             && !token.is_empty()
@@ -222,7 +249,18 @@ impl Provider {
                 key != "TOTEMCLI_API_KEY" || config("TOTEMCLI_BASE_URL").is_some(),
                 "Set TOTEMCLI_BASE_URL explicitly before sending an API key"
             );
-            req = req.bearer_auth(token);
+            Some(Cow::Owned(token))
+        } else {
+            None
+        };
+        if let Some(token) = token {
+            if messages {
+                let mut value = reqwest::header::HeaderValue::from_str(&token)?;
+                value.set_sensitive(true);
+                req = req.header("x-api-key", value);
+            } else {
+                req = req.bearer_auth(token);
+            }
         }
         let service = if key == "TOTEMCLI_ROUTER_KEY" {
             "router"
@@ -337,28 +375,13 @@ impl Provider {
             output.print(&answer)?;
             return Ok(answer);
         }
-        // Serialize history and attached files directly. Only image requests
-        // need to turn the last message into a multipart content array.
-        let mut messages = Cow::Borrowed(messages);
-        if !images.is_empty() {
-            let last = messages
-                .to_mut()
-                .last_mut()
-                .context("Missing image prompt")?;
-            let content = &mut last["content"];
-            let mut parts = vec![json!({"type":"text","text":content.take()})];
-            parts.extend(images.iter().map(crate::images::Image::url));
-            *content = Value::Array(parts);
-        }
+        let (wire, model) = Wire::select(model)?;
+        let body = wire.request(model, messages, images, !output.silent())?;
         let r = self
             .request(
-                &format!("{}/chat/completions", self.base),
+                &format!("{}{}", self.base, wire.path()),
                 "TOTEMCLI_API_KEY",
-                Some(serde_json::to_vec(&ChatRequest {
-                    model,
-                    messages,
-                    stream: !output.silent(),
-                })?),
+                Some(body),
             )
             .await?;
         if let Some(member) = member {
@@ -370,7 +393,7 @@ impl Provider {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.starts_with("text/event-stream"));
         if sse {
-            return stream_text(r, output).await;
+            return stream_text(r, output, wire).await;
         }
         let value = read_json(r).await?;
         if !value["error"].is_null() {
@@ -382,9 +405,9 @@ impl Provider {
             }
             bail!("{}", diagnosis(&value["error"]));
         }
-        let text = content(&value)?;
-        output.print(text)?;
-        Ok(text.to_owned())
+        let text = wire.content(&value)?;
+        output.print(&text)?;
+        Ok(text)
     }
 
     pub async fn route<'a>(
@@ -633,6 +656,13 @@ fn reported_limit(error: &Value) -> Option<Limit> {
 fn content(value: &Value) -> Result<&str> {
     let choice = &value["choices"][0];
     ensure!(
+        choice["message"]["refusal"].is_null(),
+        "No complete text response"
+    );
+    if choice["finish_reason"] == "length" {
+        return Err(OutputCutoff.into());
+    }
+    ensure!(
         matches!(choice["finish_reason"].as_str(), Some("stop") | None),
         "Incomplete response"
     );
@@ -644,7 +674,8 @@ fn content(value: &Value) -> Result<&str> {
 
 // Consume complete lines directly from the current HTTP chunk. Only a line
 // split across chunks needs a copy. One terminal write per chunk keeps typing fast.
-async fn stream_text(mut response: Response, output: Output) -> Result<String> {
+async fn stream_text(mut response: Response, output: Output, wire: Wire) -> Result<String> {
+    let mut decoder = wire::Decoder::new(wire);
     let mut pending = Vec::new();
     let mut text = String::new();
     let mut printed = 0;
@@ -670,7 +701,7 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
         };
         let Some(bytes) = next else {
             if !pending.is_empty() {
-                stopped = stream_line(&pending, &mut text)?;
+                stopped = decoder.line(&pending, &mut text)?;
                 if printed != 0 && text.len() > printed {
                     reply::write(&clean(&text[printed..]), false)?;
                 }
@@ -692,7 +723,7 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
                 pending.extend_from_slice(part);
                 &pending
             };
-            stopped = stream_line(line, &mut text)?;
+            stopped = decoder.line(line, &mut text)?;
             pending.clear();
             if stopped {
                 break;
@@ -782,6 +813,7 @@ fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
     match choice.finish_reason.as_deref() {
         None => Ok(false),
         Some("stop") => Ok(true),
+        Some("length") => Err(OutputCutoff.into()),
         Some(_) => bail!("Model stopped before completing the response"),
     }
 }

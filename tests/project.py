@@ -108,6 +108,8 @@ if __name__ == "__main__":
         "--live", required=True, action="store_true", help="Allow paid model calls"
     )
     parser.add_argument("--cli", type=Path, default=CLI)
+    parser.add_argument("--model", help="Optional pinned Codex model ID")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        emit(exercise(options.cli.resolve(), Path(folder), environment(False), "codex"))
+        worker = "codex:" + options.model if options.model else "codex"
+        emit(exercise(options.cli.resolve(), Path(folder), environment(False), worker))

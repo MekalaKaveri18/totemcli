@@ -52,6 +52,7 @@ impl Session {
         pinned: Option<String>,
     ) -> Result<()> {
         patch.validate_base(&self.root)?;
+        self.state.alternatives.clear();
         let reason = match verdict {
             Ok(reason) => reason,
             Err(error) => {

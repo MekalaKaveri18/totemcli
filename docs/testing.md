@@ -14,6 +14,45 @@ For the slow-response and hard-stop checks, use `TC_BUILD=release TC_SLOW_TESTS=
 
 The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
 
+## Integration and compatibility checks
+
+Run `python3 tests/client_configs.py` after a release build with Python 3.11+. It parses all eight snippet variants from the [config helper](../examples/client_config.py), starts each selected command from another directory and requests context or local help. The check also requires five invalid selections to exit with no configuration. Launching an entry directly does not test the editor itself.
+
+Start with `make check`. The terminal suite exercises the [JSON, MCP, ACP and provider interfaces](integrations.md) through real subprocesses, loopback providers and temporary projects. Tests include old MCP clients, malformed requests, cancellation, out-of-scope file references, private guards, partial streams and disjoint changes in one file. A Node.js 24+ installation enables the native macOS Node cases.
+
+```sh
+cargo build --locked --release
+TC_BUILD=release python3 tests/terminal.py -k bridge -k json_ -k wire_ -k node_ -v
+python3 tests/polyglot.py
+python3 tests/validation_cases.py --cli target/release/totemcli
+```
+
+To include Docker, first choose an existing trusted image with `/usr/bin/timeout`, Python 3 and Node.js 24+. Set `TC_TEST_IMAGE` to its full local `sha256:` image ID for `TC_BUILD=release python3 tests/terminal.py -k container_check -v`. The fixture creates new files, verifies the failures, checks a proposed change with a loopback model, then confirms the corrected originals pass. The CLI receives a deliberately invalid remote Docker host to check that it stays local.
+
+The optional [client test](../tests/clients.mjs) runs the MCP and ACP SDKs. Keep the SDK packages outside this checkout. The following commands require npm registry access and use a local fixture for model output.
+
+```sh
+scratch=$(mktemp -d)
+cp tests/clients.mjs "$scratch/"
+npm install --prefix "$scratch" --ignore-scripts --no-audit --no-fund --no-save \
+  @modelcontextprotocol/client@2.3.0 @agentclientprotocol/sdk@2.16.1
+node "$scratch/clients.mjs" "$PWD/target/release/totemcli"
+python3 tests/hosts.py --host opencode
+python3 tests/hosts.py --host gemini
+python3 tests/hosts.py --host opencode --scripted
+python3 tests/hosts.py --host gemini --scripted
+```
+
+The host checks run installed CLIs using empty temporary homes and isolated configuration. Without `--scripted`, OpenCode lists tools and Gemini CLI checks the connection. With `--scripted`, real clients dispatch the selected MCP calls under the direction of [scripted loopback responses](../tests/host_model.py). The fixture uses synthetic credentials, no paid model and only a disposable workspace. The relay records actual handshake, list, read and verification events independently of a model's answer. This tests tool dispatch and protocol compatibility. Use the live checks below for model decisions.
+
+**Live opt-in.** The following tests use signed-in accounts and may consume quota or incur charges. Replace model IDs with versions supported by your account. The host runs use only the disposable fixture. No server is added to your normal configuration.
+
+```sh
+python3 tests/hosts.py --host codex --live --model "$CODEX_MODEL"
+python3 tests/hosts.py --host claude --live --model "$CLAUDE_MODEL"
+node "$scratch/clients.mjs" "$PWD/target/release/totemcli" --live "cli:claude:$CLAUDE_MODEL"
+```
+
 ## Compare one-shot CLI overhead
 
 Build the release binary first. The optional comparison accepts paths to local
@@ -21,13 +60,14 @@ executables. It never installs a CLI or needs a provider key. Run it on macOS
 or Linux. Omit any optional binary to skip it.
 
 ```sh
-python3 tests/harness.py -n 30 --pi-bolt /path/to/pi --dsh /path/to/dsh > /tmp/turns.jsonl
+python3 tests/harness.py -n 30 --pi /path/to/pi --pi-bolt /path/to/pi-bolt --dsh /path/to/dsh > /tmp/turns.jsonl
 python3 tests/harness.py -n 100 --baseline /path/to/previous/totemcli > /tmp/revisions.jsonl
 ```
 
 Use the native [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt) binary and put
 a supported Node version on PATH for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
-The adapters were tested with Pi-Bolt 1.4.9, DSH 0.3.0-rc.2 and Node 24.24.0.
+An optional second path targets the [Pi coding agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent).
+The current fixtures ran with Pi 1.12.0, Pi-Bolt 1.7.3, DSH 0.4.0-rc.1 and Node 24.22.3.
 Pi runs in offline print mode without session storage. DSH runs its headless
 profile with the title call and tools disabled. It still persists a session.
 Each CLI gets a temporary home and an empty project. The runner rejects extra
@@ -40,6 +80,107 @@ launch to receipt of the request body (`request_ms`), the first stdout bytes
 Subtract request time from wall time per trial to isolate response handling
 and shutdown. These loopback replays measure CLI overhead. Report live model
 latency, correctness and file-edit workflows separately.
+
+## Compare local workers
+
+Use a local inference service already serving the specified model. The first script expects an Ollama-compatible server with Chat Completions, Responses and Messages. It checks a streamed answer and a repair with independent grading on each route. The second needs only Chat Completions. Prefer a dedicated loopback server with cloud features disabled and a preloaded model. These commands run actual inference.
+
+```sh
+python3 tests/local_http.py --model qwen3:4b-instruct --port 11434
+python3 tests/local_workers.py --model qwen3:4b-instruct --port 11434 --suite both \
+  --pi /path/to/pi --pi-bolt /path/to/pi-bolt --dsh /path/to/dsh
+```
+
+Use `--arms totem totem-solve` for a smaller comparison. The default runs seven workflows on each case. The original six tasks and six additional [validation cases](../tests/validation_cases.py) have separate suite labels. Clients use their own system instructions. A loopback relay forwards only messages and stream preference, pinning the upstream model, temperature 0, seed 43 and 2,048 output tokens. A server can ignore sampling arguments. The relay rejects tool schemas and never forwards the clients' authorization headers.
+
+Compare one-response generation separately from verified repairs with up to two model calls. The direct arms receive the same request for a complete Python file. A single Python code fence can be stripped. The verified arms run Totem's `--solve` against the visible regression using HTTP, Pi or Pi-Bolt as the worker. Their time includes patch application to the disposable copy. Every answer must pass the same newly staged checks, including held-out cases. A model error, timeout or broken patch counts as a failure. The JSON lines distinguish failures caught by the verifier from failures that only show up on independent checks. Prompt bytes measure serialized message arrays before server tokenization. They are not token counts or prices.
+
+### Compare an editor on the same local engine
+
+On macOS the optional [Aider](https://aider.chat/docs/config/options.html) comparison edits `solution.py` in each disposable folder. It uses [whole-file editing](https://aider.chat/docs/more/edit-formats.html), the same local Chat Completions relay and a read-only `checks.py`. The relay allows up to two model calls. Git integration, automatic lint and tests, shell suggestions and analytics are disabled. The editor runs with writes restricted to its temporary home and network limited to the loopback relay. The independent grader runs after editing. This is an editor workflow with no built-in test feedback. Keep it separate from single-response generation and verified repair scores.
+
+```sh
+scratch=$(mktemp -d)
+uv venv --python 3.12 "$scratch/editor"
+uv pip install --python "$scratch/editor/bin/python" 'aider-chat==0.86.2'
+export TIKTOKEN_CACHE_DIR="$scratch/tokenizers"
+"$scratch/editor/bin/python" -c 'import tiktoken; [tiktoken.get_encoding(n) for n in ("cl100k_base", "o200k_base")]'
+python3 tests/local_workers.py --model qwen3:4b-instruct --port 11434 --suite both \
+  --arms totem-solve aider --aider "$scratch/editor/bin/aider"
+```
+
+### Run the adapted MBPP comparison
+
+Use the [sanitized MBPP dataset](https://github.com/google-research/google-research/tree/f46ca8374b4cddef97ca4208ad986049d74d296a/mbpp) from Austin et al. The loader pins the file digest, keeps the public signature, replaces the body with a failing stub and shows the first assertion. It derives an extra `sys` import from the visible check when needed. All remaining assertions and the reference implementation stay out of prompts. This changes the original synthesis task. Results cannot be compared to leaderboard scores. Models may have seen this public dataset in training.
+
+```sh
+scratch=$(mktemp -d)
+data="$scratch/mbpp.json"
+python3 tests/mbpp.py --dataset "$data" --fetch --split validation
+python3 tests/mbpp.py --dataset "$data" --split test
+python3 tests/local_workers.py --model qwen3:4b-instruct --port 11434 \
+  --suite mbpp --dataset "$data" --split test --baseline /path/to/previous/totemcli \
+  --pi /path/to/pi --pi-bolt /path/to/pi-bolt --dsh /path/to/dsh \
+  --arms totem baseline pi pi-bolt dsh totem-solve baseline-solve \
+  > "$scratch/results.jsonl"
+```
+
+Run the controls first. Every stub must fail its visible test and every reference must pass the complete check. Only `--fetch` downloads the public dataset. Use `--split validation` (43 problems) when selecting settings. Freeze those settings before running `--split test` (257 problems). The seven workflows above produce 1,799 rows before summaries. For smaller runs use `--start 1 --stop 5`. The range is inclusive, uses position in the chosen split and preserves the rotation of clients across chunks.
+
+Recompute scores from the individual rows. Pass multiple JSONL files to combine disjoint chunks. The [scorer](../tests/score.py) checks the expected arms, matching cases and rounds, duplicate records, control failures, inconsistent model IDs within an arm and malformed measurements. The paired time statistics only include tasks where both workflows passed.
+
+```sh
+python3 tests/score.py "$scratch/results.jsonl" --expected 257 \
+  --arms totem baseline pi pi-bolt dsh totem-solve baseline-solve \
+  --pair totem-solve baseline-solve --pair totem baseline --pair totem pi
+```
+
+### Challenge passing answers with extra inputs
+
+The [EvalPlus MBPP+ v0.2.0 release](https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0) includes additional inputs. This optional, bounded comparison uses a subset of them. It cannot reproduce an official MBPP+ score. Use the same pinned sanitized MBPP test data as above.
+
+```sh
+extra="$scratch/MbppPlus.jsonl.gz"
+controls="$scratch/extra-controls.jsonl"
+curl --fail --location --proto '=https' \
+  https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz \
+  --output "$extra"
+python3 tests/extra_inputs.py --dataset "$data" --extra-inputs "$extra" > "$controls"
+```
+
+Run this before scoring. Pass `--extra-inputs "$extra" "$controls"` to `tests/local_workers.py` with `--suite mbpp --split test`. Keep the same controls file across all arms and chunks. The scorer reports how many eligible tasks passed the standard checks and how many also passed the extra checks. The original score always uses the complete split.
+
+The [preflight](../tests/extra_inputs.py) verifies the archive digest and matches task IDs, entry points and literal examples. It excludes special comparisons and complex input types, deduplicates extra arguments and takes the first 32 bounded examples in archive order, with a minimum of eight. The Google and EvalPlus implementations must agree in the verifier and the stub must fail. Exclusions have a reason in the controls file. Results use ordinary Python equality with a tolerance for floating-point values. The extra check runs in a fresh directory on an unchanged answer after the main check passes. No extra model calls are made. Agreement with a reference can still reward a shared mistake.
+
+## Public regression replays and mixed-language repairs
+
+The [comparison runner](../tests/polyglot.py) uses six original cases across JavaScript, TypeScript, Rust and Python by default. Use `--public-source DIR` instead to replay four real changes from [pretty-bytes](https://github.com/sindresorhus/pretty-bytes/commit/059c979e92cd24fa5836ef8eb8a07006700ab53a), [yocto-queue](https://github.com/sindresorhus/yocto-queue/commit/ee91589f82f7682902c848927a4d1f64558f2bcd), [p-map](https://github.com/sindresorhus/p-map/commit/1dc1d1f97512f69daabfcd917dc5802a5d79914e) and [p-timeout](https://github.com/sindresorhus/p-timeout/commit/d3892c6215a43b04c1ba1d976c37d73f9a94b648).
+
+```sh
+sources=$(mktemp -d)
+python3 tests/polyglot.py --public-source "$sources" --fetch
+python3 tests/polyglot.py --public-source "$sources"
+python3 tests/patches.py --public-source "$sources"
+```
+
+The [patch replay](../tests/patches.py) generates a real `git diff` for each of the six mixed-language reference edits and four public fixes. It verifies the patch with `--json --preview`, checks the project did not change, applies the returned diff to the disposable copy and compares the result byte-for-byte to the reference. It then reruns the checks. This measures patch compatibility without calling a model.
+
+Only `--fetch` downloads missing public source files. [Pinned commits and SHA-256 digests](../tests/public_history.py) identify both versions. Each implementation is staged byte-for-byte as `index.mjs` so it needs no package metadata. These are single-module replays using original, independent regression tests. They exclude upstream project setup and the full upstream test suites. A model may have seen public code in training. The worker receives the pre-change source and visible check. The fixed source is a grading control only.
+
+**The next commands are billable.** Each run alternates or rotates the order of the workflows. Run a single `--case` first to verify setup. Normal invocations without `--live` only validate the positive and negative controls for `polyglot.py`.
+
+```sh
+python3 tests/polyglot.py --live --codex-model "$CODEX_MODEL" --claude-model "$CLAUDE_MODEL"
+python3 tests/polyglot.py --live --public-source "$sources" \
+  --codex-model "$CODEX_MODEL" --claude-model "$CLAUDE_MODEL"
+python3 tests/compare.py --live --model "$CODEX_MODEL" --baseline /path/to/previous/totemcli
+```
+
+Each live mixed-language run starts 24 client tasks. Each public-history run starts 16. Totem supplies the selected sources, verifies the baseline and candidate and returns a diff. The benchmark applies this diff only to the disposable project. Direct Codex uses a workspace-write sandbox. Direct Claude gets Read, Edit and Write. They inspect and edit the named files themselves. The test runner checks scope and copies just the implementations to a fresh directory for grading against the same visible and held-out tests. Timing ends before that grading step. Different workflow budgets, startup costs and upstream latencies limit generalization. Report pass rates, elapsed times, attempt counts and failures separately.
+
+Append `--inline-context` to either `polyglot.py` run to also give the direct clients the source files, visible test and fact that the test failed in their initial prompt. This helps separate the effect of selecting files up front from other differences in the workflows. Native clients may still need to read files before editing them. Keep this run separate from the default.
+
+The paired `--baseline` mode runs 12 client tasks on the original six Python repairs and grades both revisions with the current CLI. It requires a distinct executable and an explicit model. This comparison keeps the worker and repair workflow fixed.
 
 ## Multi-provider routing
 

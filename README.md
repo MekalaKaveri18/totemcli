@@ -27,7 +27,9 @@
 
 TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask for a feature or fix, and see the diff in your terminal. Starting with v0.5.0, interactive edits write to your workspace by default. Press **Shift+Tab** to review before writing.
 
-[Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [MIT license](LICENSE)
+[Quick start](#quick-start) · [Integrations](docs/integrations.md) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [MIT license](LICENSE)
+
+**In this checkout** you can [check a patch without an account](docs/integrations.md#try-it-without-an-account), [generate a config for your client](docs/integrations.md#generate-a-client-config) or use TotemCLI as an ACP editor agent. Build with `cargo build --locked --release` and run `target/release/totemcli --capabilities`. The published 0.5.1 binaries predate these features.
 
 [Contributors](CONTRIBUTORS.md) · [@brandontautuan](https://github.com/brandontautuan) · [@gauravch-code](https://github.com/gauravch-code) · [@deva670](https://github.com/deva670)
 
@@ -207,6 +209,8 @@ One server can be connected at a time. Tool-enabled chat uses one worker and one
 
 ### Choose a model
 
+For [Pi, Pi-Bolt and HTTP formats](docs/integrations.md#workers-and-http-providers), choose `--model cli:pi`, `--model cli:pi-bolt`, `--model responses:ID` or `--model messages:ID`. Plain HTTP IDs keep using Chat Completions. Set the API root explicitly before sending credentials.
+
 Run `/model`, select **Codex CLI** or **Claude Code**, then pick a version or **Enter exact model ID**. The picker reads Codex's personal config and visible entries in its local model cache only when requested. Claude offers aliases including Sonnet, Opus and Haiku. Availability depends on the signed-in account. Use `/model codex default` or `/model claude default` to remove a pin.
 
 ```text
@@ -340,7 +344,7 @@ Use a fresh selection for each example. `/close` detaches files and checks and r
   "Add a low-stock alert and document the new API"
 ```
 
-`/plan` uses tracked Python and Rust files, considers up to 128 test roots and reads up to 8 MiB. `/trace` and `/project` follow simple static Python imports and Rust module declarations up to 16 files or 96 KiB. Inside Git, automatic discovery uses tracked paths. Outside Git, tracing follows eligible files under the current directory. Dynamic imports, custom module layouts and package dependencies can require manual selection. `/trace` shares the linked files for that question only. `/project` selects implementation files for editing. Checks and files already selected with `/with` stay read-only. For large Python import chains, forwarding modules can stay read-only to fit the eight-file edit limit. Plans flag matching untracked dependencies for explicit selection.
+`/plan` considers up to 128 tracked test roots and reads up to 8 MiB. `/trace` and `/project` follow simple Python imports, Rust module declarations and [relative JavaScript and TypeScript imports](docs/integrations.md#javascript-and-typescript) up to 16 files or 96 KiB. Inside Git, automatic discovery uses tracked paths. Outside Git, tracing follows eligible files under the current directory. Computed imports, custom module layouts and package dependencies can require manual selection. `/trace` shares the linked files for that question only. `/project` selects implementation files for editing. Checks and files already selected with `/with` stay read-only. For large Python import chains, forwarding modules can stay read-only to fit the eight-file edit limit. Plans flag matching untracked dependencies for explicit selection.
 
 ## Repair a bug
 
@@ -379,14 +383,15 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 3. Each attempt uses a fresh temporary copy. TotemCLI checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
 4. Answer `yes` to write or `no` to drop the proposal. You can also use `/apply` or `/discard`. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
-For a failing Python file up to 1 KiB with one simple function, the worker can return just the function. TotemCLI keeps the original signature and checks the new body. If a visible test fails, the retry gets the signature, requirements and public checks without either failing implementation. A malformed reply falls back to an exact edit against the full file. Other files keep the usual edit format.
+For a failing Python file up to 1 KiB with one simple function, the worker can return just the function. TotemCLI keeps the original signature, moves plain import declarations into the function and checks the new body. If a visible test fails, the retry gets the signature, requirements and public checks without either failing implementation. A traceback may highlight the corresponding assertion from the visible test. A malformed reply falls back to an exact edit against the full file. Other files keep the usual edit format.
 
-**Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
+**Check scope.** The native verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. A [pinned local Docker image](docs/integrations.md#use-a-local-container) can run Python scripts, unittest or Node checks on macOS or Linux. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
 
 | Entry point | What runs |
 | --- | --- |
 | `/test checks.py` | Executed assertions, synchronous zero-argument `test_*` functions and standard-library `unittest.TestCase` suites including inherited cases from helpers. Filters, skips and expected failures that leave incomplete evidence block acceptance. No site packages. |
 | `/pytest tests/test_api.py` | One pytest file with the selected Python installation’s packages. Automatic plugins, conftest, project configuration and caches are disabled. Requires pytest installed for that interpreter. |
+| `/test price.test.ts` | A `node:test` suite in JavaScript or erasable TypeScript on Node.js 24+. No npm scripts, package installs, JSX transform or type checking. |
 | `/test src/lib.rs` | A Rust test root built with `rustc --test`. Include its modules through `/project`, `/add` or `/with`. |
 | `/test Cargo.toml` | A self-contained package compiled with `cargo test --offline --no-run --tests` and a private empty Cargo home. Run the resulting test binaries in a separate read-only sandbox. Select integration tests and an optional lockfile with `/with`. No registry downloads, build scripts or doctests. |
 
@@ -478,7 +483,7 @@ Finish and undo stop on conflicting edits. Undo removes a file created by this p
 
 ## Ask for a feature or a fix
 
-In a Git checkout on macOS, name one tracked Python or Rust implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
+In a Git checkout on macOS, name one tracked Python, Rust, JavaScript or TypeScript implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
 
 ```text
 ❯ /permissions ask
@@ -523,6 +528,8 @@ If the reviewer is unavailable, returns an invalid verdict or hits a limit that 
 **Optional automatic review.** Choose it in `/settings` or use `/swarm auto` for this session. A direct fix or repair request naming a single source and describing coordinated work, a regression or edge cases can trigger local verification and a second worker. Questions and simple requests remain Solo. Use `/swarm off` to go back to review on request. Automatic review resets on `/clear` or restart. Pasted requests to start extra workers require another Enter.
 
 ## Summon agents for one task
+
+Different passing changes stay available for review. Use `/pick` to list them or `/pick NAME` to select one. With a named session, [inspect saved alternatives](docs/integrations.md#compare-saved-proposals) from a script using `--resume NAME --candidates` or export a diff with `--resume NAME --pick AGENT`. Neither command applies a change.
 
 Use a direct request at the start of a message. With both CLIs installed, you can give Codex and Claude different assignments in a single turn.
 
@@ -631,7 +638,7 @@ The executable connector should open its own loopback tunnel, set the router URL
 
 Opening a file selects it for future requests. Your provider receives the task, selected source files and any proposed diff on chat turns. Balanced chat retains up to six previous exchanges within 64,000 bytes. An explicit named chat request starts with fresh history. A default agent on the same model uses session context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
 
-Each proposal can replace one unambiguous span per selected file. Choose up to eight UTF-8 files, each up to 128 KiB. A new file requires the entire new contents. Applying stages every replacement first and preserves permission bits. Symbolic links and hard-linked write targets are excluded. Keep backups for special metadata.
+Each proposal can replace up to 64 unambiguous, non-overlapping spans across eight selected UTF-8 files, each up to 128 KiB. Every span matches the original text. A new file requires the entire new contents. Applying stages every replacement first and preserves permission bits. Symbolic links and hard-linked write targets are excluded. Keep backups for special metadata.
 
 **Multi-file writes have a crash window.** Each file replacement is atomic. If a later replacement fails, TotemCLI tries to roll back earlier files whose contents still match its own edits. Concurrent edits during the final rename can still race.
 

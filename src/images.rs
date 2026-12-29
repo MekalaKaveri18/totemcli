@@ -20,13 +20,16 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn url(&self) -> Value {
-        let url = format!(
+    pub fn data_url(&self) -> String {
+        format!(
             "data:image/{};base64,{}",
             self.format,
             STANDARD.encode(&self.bytes)
-        );
-        json!({"type":"image_url","image_url":{"url":url}})
+        )
+    }
+
+    pub fn url(&self) -> Value {
+        json!({"type":"image_url","image_url":{"url":self.data_url()}})
     }
 }
 

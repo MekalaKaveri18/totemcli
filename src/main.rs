@@ -1,3 +1,4 @@
+mod bridge;
 mod computer;
 mod continuity;
 mod doctor;
@@ -31,17 +32,24 @@ use workspace::{Proposal, Source};
 
 const HELP: &str = "\
 TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
+  --model NAME     codex, cli:claude, cli:pi, cli:pi-bolt or an HTTP model ID
+                   HTTP formats · chat-completions:ID, responses:ID, messages:ID
+  --capabilities   List protocols, features and detected workers as JSON, offline
   --agent NAME     Set the default profile for this run · solo, auto or a name
   --backup MODE    auto, off or a specific backup model (scripts default to off)
   --context MODE   Keep lean, balanced or deep chat history
   --computer MODE  macOS desktop · doctor, apps, state APP or mcp --app APP
+  --mcp            Serve selected files, checks and patch previews over MCP stdio
+  --acp            Serve an ACP v1 editor session on stdio with --model NAME
+  --json           One JSON result for a question, --edit, --solve, --preview or --check
+  --preview        With --json, check exact edits or a Git diff from stdin without a model
   --plan TASK      Preview tracked source, regression and supporting files as JSON
   --trace          Include local imports of --file in a read-only question
   --fix TASK       Discover the local scope and run a verified repair
   --project        Select editable modules imported by --test for a verified repair
   --add PATH       Select up to seven more editable files alongside --file
   --create PATH    Include an explicitly named new file in the proposed diff
-  --test PATH [--with PATH]  Run scoped checks on macOS
+  --test PATH [--with PATH]  Run isolated checks for Python, Rust or Node.js
   --pytest PATH    Run one pytest file with the selected Python installation
   --guard PATH     Additional test kept out of model prompts · repeat up to three
   --team A,B       Check two independent patches and compare passing results
@@ -53,6 +61,8 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --goal TEXT      Pin a requirement for this session's workers
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
+  --candidates     List saved alternatives as JSON with --resume NAME
+  --pick AGENT     Export one current diff with --resume NAME without applying it
   --sessions       List saved sessions, newest first (read-only)
   --recover        Inspect an interrupted multi-file apply in this directory
   doctor           Print a local health and environment report · no model call
@@ -63,7 +73,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /summon TASK     Start parallel agents for one task
   /tools [FILTER]  Browse tools on the connected MCP server
   /pool            Add and manage models for automatic routing
-  /model [NAME]    Choose Codex or Claude, then a model · /model claude sonnet
+  /model [NAME]    Choose a worker and model · /model claude sonnet
   /models          Fetch the configured server’s models
   /jobs [N]        Inspect the latest parallel run or one worker · /jobs clear
   /agent [NAME]    Select Solo, automatic routing or a profile
@@ -82,7 +92,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /compact         Keep the goal, recent instruction and one short exchange
   /switch MODEL    Carry compact context to a different worker
   /find TEXT       Find tracked files locally
-  /plan TASK       Preview a Python or Rust repair without contacting a model
+  /plan TASK       Preview a Python, Rust, JavaScript or TypeScript repair locally
   /trace [TASK]    List related files locally or include them in one question
   /project         Select the local modules used by /test and show the scope
   /fix [TASK]      Repair the previewed scope or discover it for TASK
@@ -103,7 +113,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   @auto TASK       Route to one specialist
   /route TASK      Show who would get the task
   /edit TASK       Edit selected files · Shift+Tab to ask before writing
-  /test PATH       Select a Python script, Rust test root or Cargo.toml
+  /test PATH       Select Python, a Rust test root, Cargo.toml or a node:test file
   /pytest PATH     Select a pytest regression file
   /with PATH       Include a supporting file in checks and solves · /with clear
   /guard PATH      Add a local-only regression check · /guard clear
@@ -114,7 +124,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /swarm auto      Review complex file fixes automatically this session · off to reset
   /solve TASK      Reproduce, repair and retest in temporary copies
   /diff            Show the pending edit or the last change written in this chat
-  /pick NAME       Review one proposal after a comparison
+  /pick [NAME]     List alternatives or select one proposal for review
   /apply           Write the reviewed changes if all inputs still match
   /recover         Inspect interrupted writes · diff, finish, undo or keep
   /sessions        List saved sessions
@@ -125,8 +135,9 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /update          Show release status and how to update this installation
   /quit            Exit · Ctrl+C twice at the prompt · Esc twice to clear the draft
 
-Set TOTEMCLI_BASE_URL to an OpenAI-compatible API root, including /v1.
-Use --model codex or --model cli:claude for a local CLI. HTTP defaults to local Ollama.";
+Set TOTEMCLI_BASE_URL to an API root, including /v1. HTTP defaults to local Ollama.
+Use --model NAME (Chat Completions), responses:NAME, messages:NAME,
+codex, cli:claude, cli:pi or cli:pi-bolt. HTTP prefixes keep the configured root.";
 
 struct Session {
     root: PathBuf,
@@ -142,7 +153,6 @@ struct Session {
     matches: Vec<String>,
     interactive: bool,
     images: Vec<images::Image>,
-    alternatives: Vec<(String, Proposal)>,
     // Local display only. Never sent to a worker or serialized with the journal.
     last_applied: Option<Proposal>,
     jobs: std::rc::Rc<jobs::Jobs>,
@@ -217,6 +227,61 @@ impl Session {
         }
         Ok(())
     }
+
+    fn retain_candidates(&mut self, mut choices: Vec<(String, Proposal)>) -> Result<()> {
+        choices.sort_by(|a, b| a.0.cmp(&b.0));
+        self.state.alternatives = choices;
+        // Persist before the first preview so an interruption during review
+        // cannot lose completed work. Never send a partial diff to a pipeline.
+        if self.journal.is_some() {
+            self.checkpoint("idle")?;
+            eprintln!(
+                "  Candidates saved · --resume NAME --candidates to inspect without new calls"
+            );
+        }
+        if self.interactive {
+            for (name, patch) in &self.state.alternatives {
+                println!("  {} · /pick {name} to review", self.jobs.title(name));
+                patch.show();
+            }
+        }
+        Ok(())
+    }
+
+    fn candidate_index(&self, name: &str) -> Result<usize> {
+        self.state
+            .alternatives
+            .iter()
+            .position(|(id, _)| id == name.trim_start_matches('@'))
+            .context("No matching alternative. Choose an agent listed with /pick.")
+    }
+
+    fn list_candidates(&self, as_json: bool) -> Result<()> {
+        let mut rows = Vec::new();
+        for (id, patch) in &self.state.alternatives {
+            let stale = patch.validate_base(&self.root).is_err();
+            let verified = !stale && !patch.checked.is_empty() && !patch.check_failed;
+            if as_json {
+                rows.push(json!({"agentId":id, "diff":patch.preview(), "verified":verified, "stale":stale}));
+            } else {
+                let status = if stale {
+                    "stale"
+                } else if verified {
+                    "checks passed"
+                } else {
+                    "unchecked"
+                };
+                println!("  @{id} · {status} · /pick {id} to review");
+            }
+        }
+        if as_json {
+            output_line(json!(rows))?;
+        } else if self.state.alternatives.is_empty() {
+            println!("  No patch candidates.");
+        }
+        Ok(())
+    }
+
     fn open(&mut self, path: &str) -> Result<()> {
         let file = Source::read(&self.root, path)?;
         if self
@@ -260,7 +325,7 @@ impl Session {
         self.state.review = None;
         self.discussion = None;
         self.plan = None;
-        self.alternatives.clear();
+        self.state.alternatives.clear();
         self.state.history.clear();
         self.state.proposal = None;
         self.state.file = None;
@@ -292,7 +357,7 @@ impl Session {
             self.state.routes.clear();
             self.state.history.clear();
         }
-        self.alternatives.clear();
+        self.state.alternatives.clear();
         self.plan = None;
         Ok(())
     }
@@ -316,6 +381,7 @@ impl Session {
             "Already selected as an input."
         );
         self.state.added.push(file.path);
+        self.state.alternatives.clear();
         self.state.routes.clear();
         self.state.history.clear();
         Ok(())
@@ -528,12 +594,6 @@ impl Session {
                 Box::pin(self.repair("", task, None, solve::Mode::Conversation)).await?;
                 return Ok(None);
             }
-        }
-        if matches!(
-            action,
-            "/edit" | "/test" | "/pytest" | "/with" | "/guard" | "/add" | "/discard"
-        ) {
-            self.alternatives.clear();
         }
         match action {
             "/agent" if arg.is_empty() => {
@@ -815,6 +875,7 @@ impl Session {
                         self.state.inputs.push(file.path);
                         println!("  Supporting files are shared with the worker on /solve.");
                     }
+                    self.state.alternatives.clear();
                     self.clear_last_check();
                     self.status();
                     if self.state.proposal.is_some() {
@@ -940,19 +1001,16 @@ impl Session {
                 }
             }
             "/diff" => self.diff()?,
+            "/pick" if arg.is_empty() => self.list_candidates(false)?,
             "/pick" => {
                 ensure!(
                     self.state.proposal.is_none(),
                     "Review or discard the current edit first."
                 );
-                let index = self
-                    .alternatives
-                    .iter()
-                    .position(|(id, _)| id == arg.trim_start_matches('@'))
-                    .context("No matching alternative. Choose an agent listed with /pick.")?;
-                self.alternatives[index].1.validate_base(&self.root)?;
-                let (id, patch) = self.alternatives.swap_remove(index);
-                self.alternatives.clear();
+                let index = self.candidate_index(arg)?;
+                self.state.alternatives[index].1.validate_base(&self.root)?;
+                let (id, patch) = self.state.alternatives.swap_remove(index);
+                self.state.alternatives.clear();
                 println!("  Selected @{id} for review");
                 self.state.proposal = Some(patch);
                 self.diff()?;
@@ -980,6 +1038,7 @@ impl Session {
                 }
             }
             "/discard" => {
+                self.state.alternatives.clear();
                 self.state.routes.clear();
                 self.state.review = None;
                 self.jobs.clear();
@@ -1025,7 +1084,7 @@ impl Session {
                 {
                     if let Some(path) = summon::discussion_path(line) {
                         self.discussion = Some((self.state.model.clone(), path.to_owned()));
-                    } else if (line.contains(".py") || line.contains(".rs"))
+                    } else if workspace::plan::mentions_source(line)
                         && workspace::plan::one_source(line) != self.focus()
                     {
                         self.discussion = None;
@@ -1296,7 +1355,24 @@ impl Session {
                 }
             }
         }
-        messages.push(json!({"role":"user","content":data.to_string()}));
+        // In a standalone, multiline question the user's message is the entire
+        // payload. Escaping it inside another JSON string encourages smaller
+        // models to reproduce literal backslashes in returned source code.
+        let literal = output == Output::Text
+            && !self.interactive
+            && self.journal.is_none()
+            && group.is_none()
+            && target.is_empty()
+            && messages.len() == 1
+            && task.contains('\n')
+            && self.images.is_empty()
+            && data.as_object().is_some_and(|fields| fields.len() == 1);
+        let content = if literal {
+            task.to_owned()
+        } else {
+            data.to_string()
+        };
+        messages.push(json!({"role":"user","content":content}));
         if let Some(request) = group {
             let workers = request.workers(self, agent)?;
             Box::pin(self.summon(
@@ -1311,6 +1387,7 @@ impl Session {
             return Ok(None);
         }
         let mut turn = Turn::new(ordinary, target, agent);
+        turn.literal_task = literal;
         let answer = turn
             .send(self, model, agent, messages, output, || {
                 if let Some(pending) = &self.state.proposal {
@@ -1389,6 +1466,7 @@ impl Session {
         if edit {
             let change = Proposal::new(&files, &answer)?;
             change.validate_base(&self.root)?;
+            self.state.alternatives.clear();
             change.show();
             self.state.proposal = Some(change);
         }
@@ -1554,7 +1632,23 @@ fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
 }
 
 fn main() -> Result<()> {
+    let mut starting = None;
+    let result = launch(&mut starting);
+    if result.is_err()
+        && let Some(operation) = starting
+    {
+        operation.error("setup")?;
+    }
+    result
+}
+
+fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     let mut args = env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "--capabilities").is_some() {
+        ensure!(args.next().is_none(), "Use --capabilities on its own.");
+        output_line(bridge::capabilities())?;
+        return Ok(());
+    }
     if args.next_if(|arg| arg == "doctor").is_some() {
         match args.next().as_deref() {
             None => {
@@ -1609,7 +1703,12 @@ fn main() -> Result<()> {
     let mut route = false;
     let mut named = None;
     let mut diff = false;
+    let mut candidates = false;
+    let mut pick = None;
     let mut explicit_model = false;
+    let mut protocol = None;
+    let mut json_mode = false;
+    let mut preview = false;
     let mut test = None;
     let mut pytest = false;
     let mut extra = vec![];
@@ -1633,6 +1732,14 @@ fn main() -> Result<()> {
                     &args.next().context("Expected lean, balanced or deep")?,
                 )?)
             }
+            "--mcp" | "--acp" => {
+                ensure!(protocol.is_none(), "Choose one stdio protocol.");
+                protocol = Some(if arg == "--mcp" {
+                    bridge::Protocol::Mcp
+                } else {
+                    bridge::Protocol::Acp
+                });
+            }
             "--model" => {
                 model = args.next().context("Expected a model name")?;
                 explicit_model = true;
@@ -1644,6 +1751,8 @@ fn main() -> Result<()> {
             }
             "--create" => created.push(args.next().context("Expected a new file path")?),
             "--edit" => edit = true,
+            "--json" => json_mode = true,
+            "--preview" => preview = true,
             "--solve" => solve = true,
             "--plan" => plan = true,
             "--trace" => trace = true,
@@ -1661,6 +1770,11 @@ fn main() -> Result<()> {
             "--route" => route = true,
             "--aws" => aws = true,
             "--diff" => diff = true,
+            "--candidates" => candidates = true,
+            "--pick" => {
+                ensure!(pick.is_none(), "Choose one candidate.");
+                pick = Some(args.next().context("Expected an agent name")?);
+            }
             "--sessions" => bail!("Use --sessions on its own."),
             "--session" | "--resume" => {
                 ensure!(named.is_none(), "Choose one session");
@@ -1703,6 +1817,55 @@ fn main() -> Result<()> {
             _ => prompt.push(arg),
         }
     }
+    ensure!(
+        !preview || json_mode,
+        "Use --preview with --json and an edits object or Git diff on stdin."
+    );
+    if protocol.is_some() || json_mode {
+        ensure!(
+            protocol.is_none() || !json_mode,
+            "Choose --json, --mcp or --acp."
+        );
+        ensure!(
+            !(plan || route || fix || trace || aws || fallback || diff || candidates)
+                && pick.is_none()
+                && team.is_none()
+                && named.is_none()
+                && agent.is_none()
+                && backup.is_none()
+                && window.is_none()
+                && goal.is_empty(),
+            "Use a single selected model and file scope for --json, --mcp or --acp."
+        );
+    }
+    if let Some(mode) = protocol {
+        ensure!(
+            !(check || solve || edit) && prompt.is_empty() && created.is_empty(),
+            "Stdio servers accept file and check selections only. Use --model for --acp."
+        );
+        if mode == bridge::Protocol::Mcp {
+            ensure!(
+                !explicit_model && (file.is_some() || project),
+                "Use --mcp with --file PATH or --project --test PATH. No model is used."
+            );
+        } else {
+            ensure!(!model.is_empty(), "Choose --model NAME for --acp.");
+            ensure!(
+                test.is_none() || file.is_some() || project,
+                "Select an implementation file for the check."
+            );
+        }
+    }
+    let export = candidates || pick.is_some();
+    if export {
+        ensure!(
+            named.as_ref().is_some_and(|(_, resume)| *resume)
+                && !(candidates && pick.is_some())
+                && !(edit || solve || check || route || diff || plan || fix || project || trace)
+                && prompt.is_empty(),
+            "Use --resume NAME with either --candidates or --pick AGENT."
+        );
+    }
     if project {
         ensure!(
             test.is_some()
@@ -1720,6 +1883,29 @@ fn main() -> Result<()> {
         "Use --file or --project and at most seven --add paths"
     );
     ensure!(!solve || !edit, "Choose either --edit or --solve");
+    let batch = if json_mode {
+        let op = bridge::Operation::select(check, preview, edit, solve)?;
+        if op.offline() {
+            ensure!(
+                !explicit_model && prompt.is_empty(),
+                "No model or prompt is used for this operation."
+            );
+        }
+        // Once the request has an unambiguous operation, report setup
+        // failures (such as a missing file) through the same JSON channel.
+        *starting = Some(op);
+        if !op.offline() {
+            ensure!(
+                !model.is_empty(),
+                "Choose --model NAME for this JSON request."
+            );
+        }
+        Some(op)
+    } else {
+        None
+    };
+    let offline =
+        protocol == Some(bridge::Protocol::Mcp) || batch.is_some_and(bridge::Operation::offline);
     ensure!(
         !trace
             || !(route || solve || edit || check || plan || fix || diff || !created.is_empty())
@@ -1798,9 +1984,17 @@ fn main() -> Result<()> {
     );
     let mut session = Session {
         root: env::current_dir()?.canonicalize()?,
-        provider: Provider::new()?,
+        provider: if offline {
+            Provider::offline()
+        } else {
+            Provider::new()?
+        },
         mcp: None,
-        profiles: provider::agents()?,
+        profiles: if protocol.is_some() || json_mode {
+            vec![]
+        } else {
+            provider::agents()?
+        },
         direct: provider::direct_agents().to_vec(),
         model_source: if explicit_model {
             "--model"
@@ -1824,7 +2018,6 @@ fn main() -> Result<()> {
         matches: Vec::new(),
         interactive: false,
         images: vec![],
-        alternatives: Vec::new(),
         last_applied: None,
         jobs: Default::default(),
         auto_review: false,
@@ -1833,7 +2026,7 @@ fn main() -> Result<()> {
         choices: Vec::new(),
     };
     let mut startup_warning = None;
-    if env::var_os("HOME").is_some() {
+    if !offline && env::var_os("HOME").is_some() {
         match provider::pool::Pool::load() {
             Ok(pool) => session.provider.pool = pool,
             Err(e)
@@ -1874,6 +2067,13 @@ fn main() -> Result<()> {
     for new_path in created {
         session.create(&new_path, true)?;
     }
+    if let Some(mode) = protocol {
+        return run_async(interruptible(bridge::serve(&session, mode)));
+    }
+    if let Some(op) = batch {
+        *starting = None;
+        return run_async(interruptible(op.run(&session, prompt.join(" "))));
+    }
     if project {
         eprintln!(
             "  Project · editable {}",
@@ -1903,6 +2103,7 @@ fn main() -> Result<()> {
         );
     }
     let interactive = prompt.is_empty()
+        && !export
         && !edit
         && !solve
         && !check
@@ -1949,7 +2150,7 @@ fn main() -> Result<()> {
         && !resuming
         && !explicit_model
         && session.state.model.is_empty()
-        && let Some(first) = native::Adapter::installed().first()
+        && let Some(first) = native::Adapter::automatic().next()
     {
         session.model_source = "installed CLI · /model to choose a version";
         session.state.model = first.id().to_owned();
@@ -1985,6 +2186,15 @@ fn main() -> Result<()> {
     }
     if diff {
         return session.diff();
+    }
+    if candidates {
+        return session.list_candidates(true);
+    }
+    if let Some(name) = pick {
+        let (_, patch) = &session.state.alternatives[session.candidate_index(&name)?];
+        patch.validate_base(&session.root)?;
+        patch.show();
+        return Ok(());
     }
     if trace && prompt.is_empty() {
         return run_async(interruptible(session.ask("", false, false, true))).map(drop);

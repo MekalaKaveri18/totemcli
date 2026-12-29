@@ -1,7 +1,9 @@
 //! File scope comes from the operator or explicit local discovery. A worker never supplies a path.
+pub(crate) mod javascript;
 pub mod plan;
 pub mod recovery;
 mod render;
+mod unified;
 use anyhow::{Context, Result, ensure};
 pub(crate) use render::show_job_diff;
 use serde::{Deserialize, Serialize};
@@ -11,7 +13,8 @@ use std::{
     path::{Component, Path},
 };
 
-const MAX_FILE: usize = 128 * 1024;
+pub const MAX_FILE: usize = 128 * 1024;
+pub const MAX_EDITS: usize = 64;
 
 fn allowed(path: &str) -> bool {
     !path.is_empty()
@@ -246,33 +249,60 @@ pub struct Proposal {
 }
 
 impl Change {
-    fn replacement(source: &Source, edit: Edit) -> Result<String> {
-        let Edit {
+    fn replacement(source: &Source, edits: Vec<Edit>) -> Result<String> {
+        // Resolve all spans against the same original. A replacement must never
+        // become another edit's target, even when a worker sends edits in order.
+        let crlf = source.text.contains("\r\n") && !source.text.replace("\r\n", "").contains('\n');
+        ensure!(
+            !source.text.is_empty() || edits.len() == 1,
+            "Provide one replacement for an empty file"
+        );
+        let mut spans = Vec::with_capacity(edits.len());
+        for Edit {
             mut before,
             mut after,
             ..
-        } = edit;
-        ensure!(
-            (source.text.is_empty() || !before.is_empty()) && before != after,
-            "Empty or unchanged proposal"
-        );
-        if source.text.contains("\r\n") && !source.text.replace("\r\n", "").contains('\n') {
-            before = before.replace("\r\n", "\n").replace('\n', "\r\n");
-            after = after.replace("\r\n", "\n").replace('\n', "\r\n");
+        } in edits
+        {
+            if crlf {
+                before = before.replace("\r\n", "\n").replace('\n', "\r\n");
+                after = after.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+            ensure!(
+                (source.text.is_empty() || !before.is_empty()) && before != after,
+                "Empty or unchanged proposal"
+            );
+            let start = source
+                .text
+                .find(&before)
+                .context("Edit does not match the selected file")?;
+            ensure!(
+                source.text.rfind(&before) == Some(start),
+                "Ambiguous edit. Include more surrounding lines."
+            );
+            spans.push((start, start + before.len(), after));
         }
-        let start = source
-            .text
-            .find(&before)
-            .context("Edit does not match the selected file")?;
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut cursor = 0;
+        let mut revised = String::with_capacity(source.text.len());
+        for (start, end, after) in spans {
+            ensure!(
+                start >= cursor,
+                "Overlapping edits. Combine them into one replacement."
+            );
+            ensure!(
+                revised.len() + start - cursor + after.len() <= MAX_FILE,
+                "Proposed file exceeds 128 KiB"
+            );
+            revised.push_str(&source.text[cursor..start]);
+            revised.push_str(&after);
+            cursor = end;
+        }
         ensure!(
-            source.text.rfind(&before) == Some(start),
-            "Ambiguous edit. Include more surrounding lines."
-        );
-        ensure!(
-            source.text.len() - before.len() + after.len() <= MAX_FILE,
+            revised.len() + source.text.len() - cursor <= MAX_FILE,
             "Proposed file exceeds 128 KiB"
         );
-        let revised = source.text.replacen(&before, &after, 1);
+        revised.push_str(&source.text[cursor..]);
         ensure!(
             !revised.contains("PRIVATE KEY-----"),
             "Refusing private key material"
@@ -423,10 +453,14 @@ impl Proposal {
         ensure!(!files.is_empty(), "Select a source file");
         let answer = json_body(answer);
         let edits = if files.len() == 1 {
-            vec![
-                serde_json::from_str::<Edit>(answer)
-                    .context("Expected one JSON edit with before and after")?,
-            ]
+            match serde_json::from_str::<Edit>(answer) {
+                Ok(edit) => vec![edit],
+                Err(_) => {
+                    serde_json::from_str::<Edits>(answer)
+                        .context("Expected a JSON edit with before and after, or an edits array")?
+                        .edits
+                }
+            }
         } else {
             serde_json::from_str::<Edits>(answer)
                 .context("Expected an edits array with file, before and after")?
@@ -446,40 +480,44 @@ impl Proposal {
 
     fn from_edits(files: &[Source], edits: Vec<Edit>) -> Result<Self> {
         ensure!(
-            !edits.is_empty() && edits.len() <= files.len(),
-            "Supply one edit per changed file"
+            (1..=MAX_EDITS).contains(&edits.len()),
+            "Supply 1 to {MAX_EDITS} edits"
         );
-        let mut replacements: Vec<Option<String>> = vec![None; files.len()];
+        let mut groups: Vec<Vec<Edit>> = (0..files.len()).map(|_| Vec::new()).collect();
         for edit in edits {
             let number = edit.file.unwrap_or(if files.len() == 1 { 1 } else { 0 });
             ensure!(
                 (1..=files.len()).contains(&number),
                 "Choose a supplied file number"
             );
-            let slot = &mut replacements[number - 1];
-            ensure!(slot.is_none(), "Duplicate edit for file {number}");
-            *slot = Some(
-                Change::replacement(&files[number - 1], edit)
-                    .with_context(|| format!("Invalid replacement for file {number}"))?,
-            );
+            groups[number - 1].push(edit);
         }
         ensure!(
             files
                 .iter()
-                .zip(&replacements)
-                .all(|(file, change)| !file.create || change.is_some()),
+                .zip(&groups)
+                .all(|(file, edits)| !file.create || !edits.is_empty()),
             "Provide contents for every requested new file."
         );
         let mut changes = files
             .iter()
-            .zip(replacements)
-            .map(|(source, replacement)| Change {
-                source: source.clone(),
-                revised: replacement.unwrap_or_else(|| source.text.clone()),
+            .zip(groups)
+            .enumerate()
+            .map(|(i, (source, edits))| {
+                let revised = if edits.is_empty() {
+                    source.text.clone()
+                } else {
+                    Change::replacement(source, edits)
+                        .with_context(|| format!("Invalid replacement for file {}", i + 1))?
+                };
+                Ok(Change {
+                    source: source.clone(),
+                    revised,
+                })
             });
         Ok(Self {
-            first: changes.next().unwrap(),
-            others: changes.collect(),
+            first: changes.next().context("Select a source file")??,
+            others: changes.collect::<Result<Vec<_>>>()?,
             checked: vec![],
             check_failed: false,
             baseline_passed: false,
@@ -593,6 +631,77 @@ impl Proposal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_edits_bind_to_the_original_and_preserve_crlf() -> Result<()> {
+        let files = [Source {
+            path: "a.ts".into(),
+            text: "red\r\nkeep 🍎\r\nblue\r\n".into(),
+            create: false,
+        }];
+        let patch = Proposal::new(
+            &files,
+            r#"{"edits":[
+            {"before":"blue\n","after":"red\n"},
+            {"before":"red\n","after":"blue\n"}
+        ]}"#,
+        )?;
+        assert_eq!(patch.revised()[0].text, "blue\r\nkeep 🍎\r\nred\r\n");
+        let files = [
+            files[0].clone(),
+            Source {
+                path: "b.ts".into(),
+                text: String::new(),
+                create: true,
+            },
+        ];
+        let patch = Proposal::new(
+            &files,
+            r#"{"edits":[
+            {"file":1,"before":"red","after":"λ"},
+            {"file":2,"before":"","after":"export {};\n"},
+            {"file":1,"before":"blue","after":"green"}
+        ]}"#,
+        )?;
+        assert_eq!(patch.revised()[0].text, "λ\r\nkeep 🍎\r\ngreen\r\n");
+        assert_eq!(patch.revised()[1].text, "export {};\n");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_overlap_cascading_changes_and_excessive_edits() {
+        let mut files = [Source {
+            path: "code".into(),
+            text: "abcd".into(),
+            create: false,
+        }];
+        for edits in [
+            r#"[{"before":"ab","after":"c"},{"before":"bc","after":"d"}]"#,
+            r#"[{"before":"ab","after":"x"},{"before":"x","after":"d"}]"#,
+            r#"[{"before":"abc","after":"a"},{"before":"b","after":"d"}]"#,
+            r#"[{"before":"ab","after":"a"},{"before":"cd","after":"bcd"}]"#,
+            r#"[{"before":"ab","after":"PRIVATE "},{"before":"cd","after":"KEY-----"}]"#,
+        ] {
+            assert!(Proposal::new(&files, &format!(r#"{{"edits":{edits}}}"#)).is_err());
+        }
+        files[0].text.clear();
+        assert!(
+            Proposal::new(
+                &files,
+                r#"{"edits":[{"before":"","after":"one"},{"before":"","after":"two"}]}"#
+            )
+            .is_err()
+        );
+        let mut edits = Vec::new();
+        for i in 0..=MAX_EDITS {
+            let before = format!("[{i}]");
+            files[0].text.push_str(&before);
+            edits.push(serde_json::json!({"before":before,"after":"a"}));
+        }
+        assert!(Proposal::new(&files, &serde_json::json!({"edits":edits}).to_string()).is_err());
+        edits.pop();
+        assert!(Proposal::new(&files, &serde_json::json!({"edits":edits}).to_string()).is_ok());
+    }
+
     #[test]
     fn multi_file_rejects_unknown_repeated_and_path_based_targets() {
         let files = ["a.rs", "b.rs"].map(|p| Source {

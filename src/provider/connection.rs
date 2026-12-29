@@ -44,7 +44,9 @@ pub fn normalize(raw: &str) -> Result<String> {
     let url = endpoint(raw)?;
     let base = url.as_str().trim_end_matches('/');
     ensure!(
-        !base.ends_with("/chat/completions") && !base.ends_with("/models"),
+        !["/chat/completions", "/models", "/responses", "/messages"]
+            .iter()
+            .any(|path| base.ends_with(path)),
         "Enter the API root, including /v1 if required."
     );
     Ok(base.to_owned())
