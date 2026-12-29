@@ -15,6 +15,9 @@ use std::{
     time::SystemTime,
 };
 
+// Up to four alternatives can retain eight source/revised pairs each.
+const MAX_SESSION: u64 = 32 * 1024 * 1024;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub model: String,
@@ -28,6 +31,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<String>,
     pub proposal: Option<Proposal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<(String, Proposal)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<crate::solve::SavedReview>,
     pub history: Vec<Value>,
@@ -92,6 +97,9 @@ impl State {
 
     // Older clients must never restore just the first file of a pending group.
     fn bound_to(&self, binding: &str) -> String {
+        if !self.alternatives.is_empty() {
+            return format!("v6-{binding}");
+        }
         if self.review.is_some() {
             return format!("v5-{binding}");
         }
@@ -203,7 +211,7 @@ impl Journal {
         // operation. Only interrupted sessions need a repair write on open.
         let mut needs_save = false;
         if resume {
-            let data = read_bounded(&path, 12_000_000).context("Cannot read session")?;
+            let data = read_bounded(&path, MAX_SESSION).context("Cannot read session")?;
             let record: Record<State> = serde_json::from_slice(&data).context("Invalid session")?;
             if record.binding != record.state.bound_to(&binding) {
                 provider.restore_connection()?;
@@ -214,6 +222,18 @@ impl Journal {
                 "Workspace, provider or agent profiles changed. Open a new session."
             );
             *state = record.state;
+            if !state.alternatives.is_empty() {
+                ensure!(
+                    state.alternatives.len() <= 4
+                        && state.proposal.is_none()
+                        && !state.review_paused(),
+                    "Inconsistent saved candidates"
+                );
+                eprintln!(
+                    "  Restored {} patch candidates. Use /pick to list them.",
+                    state.alternatives.len()
+                );
+            }
             needs_save = record.operation != "idle";
             if record.operation == "apply"
                 && let Some(p) = &state.proposal
@@ -260,7 +280,7 @@ impl Journal {
     }
 
     pub fn save(&self, state: &State, operation: &str) -> Result<()> {
-        write_private(
+        write_bounded(
             &self.path,
             &Record {
                 binding: state.bound_to(&self.binding),
@@ -268,6 +288,7 @@ impl Journal {
                 root: self.root.clone(),
                 state,
             },
+            MAX_SESSION,
         )
     }
 }
@@ -350,6 +371,8 @@ pub struct SessionSummary {
 struct SummaryState {
     model: String,
     proposal: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    alternatives: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -624,11 +647,11 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
             }
         };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if meta.len() > 12_000_000 {
+        if meta.len() > MAX_SESSION {
             note(&mut skipped);
             continue;
         }
-        let Ok(data) = read_bounded(&path, 12_000_000) else {
+        let Ok(data) = read_bounded(&path, MAX_SESSION) else {
             note(&mut skipped);
             continue;
         };
@@ -649,7 +672,7 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
                 safe_field(&record.state.model)
             },
             modified,
-            pending: record.state.proposal.is_some(),
+            pending: record.state.proposal.is_some() || !record.state.alternatives.is_empty(),
             locked: locked(&path.with_extension("lock")),
         });
     }
@@ -663,12 +686,22 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
 }
 
 pub(crate) fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_bounded(path, value, u64::MAX)
+}
+
+fn write_bounded(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
     let dir = path.parent().unwrap();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     {
         let mut writer = BufWriter::new(&mut tmp);
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
+    }
+    if max_bytes != u64::MAX {
+        ensure!(
+            tmp.as_file().metadata()?.len() <= max_bytes,
+            "Checkpoint too large. Previous session preserved."
+        );
     }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;

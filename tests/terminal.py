@@ -22,9 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import project
+from bridge_cases import BridgeTests
 from mcp_cases import McpTests, mcp_http
+from node_cases import NodeTests
 from pool_cases import PoolTests
 from preferences import Preferences
+from provider_cases import ProviderTests
 
 
 # Preserve the launcher symlink when testing an installed npm package.
@@ -63,6 +66,15 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if hasattr(self.server, "wire_replies"):
+            return self.reply(*self.server.wire_replies.pop(0))
+        if hasattr(self.server, "wire"):
+            self.server.wire_auth = (
+                self.headers.get("Authorization"),
+                self.headers.get("x-api-key"),
+                self.headers.get("anthropic-version"),
+            )
+            return self.reply(*self.server.wire)
         if self.path.startswith("/mcp"):
             return mcp_http(self, body)
         if hasattr(self.server, "api_checks"):
@@ -117,6 +129,8 @@ class Endpoint(BaseHTTPRequestHandler):
             if getattr(self.server, "hold_edit", False):
                 self.server.waiting.set()
                 self.server.release.wait(6)
+                if getattr(self.server, "cancelled", False):
+                    return
             if body["model"] == "stall":
                 self.server.waiting.set()
                 self.server.release.wait(8)
@@ -195,7 +209,9 @@ class Endpoint(BaseHTTPRequestHandler):
         self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
 
 
-class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
+class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, ProviderTests, unittest.TestCase):
+    cli = CLI
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -251,13 +267,21 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         )
 
     def run_cli(self, *args, success=True):
+        timeout = 5
+        if "--check" in args:
+            # Keep the 5 s startup allowance in addition to the CLI's 30 s
+            # deadline for each check, including separate runs for local guards.
+            timeout += 30 * (1 + args.count("--guard"))
+        if "TOTEMCLI_VERIFY_IMAGE" in self.env or "Cargo.toml" in args:
+            # A Cargo repair compiles the original and proposal separately.
+            timeout = max(timeout, 65)
         proc = subprocess.run(
             [CLI, *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
@@ -963,6 +987,27 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(len(self.server.calls), 2)
         self.assertNotIn("local-only-value", str(self.server.calls))
         self.assertIn("AssertionError", str(self.server.calls))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_repair_focus_follows_the_failing_visible_assertion_only(self):
+        path = self.root / "solution.py"
+        path.write_text("def solve(x):\n    return x - 1\n")
+        first = "assert solve(3) == 4"
+        second = "assert solve(-1) == 0"
+        (self.root / "checks.py").write_text(
+            "from solution import solve\nprint('runtime-' + 'only')\n" + first + "\n" + second + "\n"
+        )
+        (self.root / "private.py").write_text("from solution import solve\nassert solve(920)==921\n")
+        self.server.answers = ["def solve(x):\n    return 4", "def solve(x):\n    return x + 1"]
+        self.run_cli("--solve", "--file", path.name, "--test", "checks.py", "--guard",
+                     "private.py", "increment by one")
+        requests = [json.loads(b["messages"][-1]["content"]) for _, b in self.server.calls]
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("failing_public_assertion", requests[0])
+        self.assertEqual(requests[1]["failing_public_assertion"], second)
+        self.assertNotIn("runtime-only", str(requests))
+        self.assertNotIn("920", str(requests))
+        self.assertNotIn("private.py", str(requests))
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_repair_categorizes_type_errors_without_sending_runtime_values(self):
@@ -1910,12 +1955,15 @@ time.sleep(12)
 
     def test_summon_edit_disagreement_requires_pick_and_apply(self):
         del self.env["TOTEMCLI_PERMISSIONS"]
+        self.env["HOME"] = str(self.root.parent)
         self.server.edits = [
             [{"file": 1, "before": "left - right", "after": "left + right"}],
             [{"file": 1, "before": "left - right", "after": "left * right"}],
         ]
         (self.root / "more.rs").write_text("fn more() {}\n")
-        master, proc, prompt = self.interactive("--file", "add.rs", "--add", "more.rs")
+        master, proc, prompt = self.interactive(
+            "--session", "edit-choices", "--file", "add.rs", "--add", "more.rs"
+        )
         prompt()
         choices = prompt("/edit summon agents to repair")
         self.assertIn("/pick reviewer", choices)
@@ -1923,10 +1971,83 @@ time.sleep(12)
         self.assertIn("proposed", prompt("/jobs"))
         self.assertIn("add.rs", prompt("/jobs @reviewer"))
         self.assertIn("No pending edit", prompt("/apply"))
+        proc.kill()
+        proc.wait(timeout=3)
+        master, proc, prompt = self.interactive("--resume", "edit-choices")
+        self.assertIn("Restored 2 patch candidates", prompt())
+        self.assertIn("unchecked", prompt("/pick"))
+        self.assertIn("Cannot open", prompt("/test missing.py"))
+        self.assertIn("@reviewer", prompt("/pick"))
         self.assertIn("Selected @reviewer", prompt("/pick reviewer"))
         self.assertEqual(self.file.read_text(), self.original)
         self.assertEqual(len(self.server.calls), 2)
         self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_verified_batch_candidates_export_and_resume_without_worker_calls(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.server.candidates = {
+            "reverse": (0, dict(before="x - y", after="y - x")),
+            "absolute": (0, dict(before="x - y", after="abs(x - y)")),
+        }
+        Path(self.env["TOTEMCODE_AGENTS"]).write_text(
+            json.dumps([dict(id=name, name=name, model=name, capabilities=["Python"])
+                        for name in self.server.candidates])
+        )
+        source = self.root / "calc.py"
+        original = "def gap(x,y): return x - y\n"
+        source.write_text(original)
+        check = self.root / "check.py"
+        check.write_text("from calc import gap\nassert gap(6,9)==3\n")
+        guard = self.root / "privateguard.py"
+        guard.write_text("from calc import gap\nassert gap(42,88)==46\n")
+        resume = ("--resume", "batch-review")
+        args = (*resume, "--candidates")
+        self.assertEqual(self.run_cli(
+            "--session", "batch-review", "--team", "reverse,absolute", "--solve",
+            "--file", source.name, "--test", check.name, "--guard", guard.name,
+            "fix the gap", success=False
+        ), "")
+        patches = {p["agentId"]: p for p in json.loads(self.run_cli(*args))}
+        self.assertEqual(set(patches), {"absolute", "reverse"})
+        self.assertTrue(all(p["verified"] and not p["stale"] for p in patches.values()))
+        self.assertIn("abs(x - y)", patches["absolute"]["diff"])
+        self.assertIn("y - x", patches["reverse"]["diff"])
+        self.assertEqual(self.run_cli(*resume, "--pick", "@absolute"), patches["absolute"]["diff"])
+        self.assertEqual(self.run_cli(*resume, "--pick", "absent", success=False), "")
+        self.assertEqual(self.run_cli(*args, "ignore", success=False), "")
+        self.assertEqual(self.run_cli("--candidates", success=False), "")
+        self.assertEqual(source.read_text(), original)
+        self.assertNotIn("privateguard", str(self.server.calls) + str(patches))
+        saved_guard = guard.read_text()
+        guard.write_text(saved_guard + "# Edited since verification\n")
+        self.assertTrue(all(p["stale"] and not p["verified"] for p in json.loads(self.run_cli(*args))))
+        self.assertEqual(self.run_cli(*resume, "--pick", "absolute", success=False), "")
+        master, proc, prompt = self.interactive(*resume)
+        self.assertIn("Restored 2 patch candidates", prompt())
+        self.assertIn("privateguard.py changed", prompt("/pick absolute"))
+        guard.write_text(saved_guard)
+        self.assertIn("Selected @absolute", prompt("/pick absolute"))
+        self.assertEqual(source.read_text(), original)
+        self.assertIn("Applied. Passed check.py", prompt("/apply"))
+        self.assertIn("abs(x - y)", source.read_text())
+        self.quit(master, proc)
+        self.assertEqual(json.loads(self.run_cli(*args)), [])
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_multi_span_edit_preview_is_the_resumable_patch(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.server.edits = [[
+            {"file": 1, "before": "blue", "after": "red"},
+            {"file": 1, "before": "red", "after": "blue"},
+        ]]
+        self.file.write_text("red\nunchanged\nblue\n")
+        diff = self.run_cli("--session", "spans", "--file", "add.rs", "--edit", "swap colors")
+        self.assertEqual(self.run_cli("--resume", "spans", "--diff"), diff)
+        self.assertIn("+blue", diff)
+        self.assertIn("+red", diff)
+        self.assertEqual(self.file.read_text(), "red\nunchanged\nblue\n")
+        self.assertEqual(len(self.server.calls), 1)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_summon_verified_repair_does_not_change_the_saved_team(self):

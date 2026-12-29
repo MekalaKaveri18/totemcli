@@ -4,10 +4,21 @@ A routine task should use a single model. Extra calls should answer a specific q
 
 ## Current scope
 
-- The macOS verifier covers standalone scripts, Python `unittest`, scoped pytest files, Rust test roots and self-contained offline Cargo packages. The [project fixture](../tests/project.py) exercises a two-module repair. Dependency-heavy builds, custom plugins and additional operating systems still need separate isolation and compatibility tests.
+- The native macOS verifier covers standalone Python scripts, `unittest`, scoped pytest, `node:test` on Node.js 24+, Rust test roots and self-contained offline Cargo packages. A [pinned Docker image](integrations.md#use-a-local-container) supports Python scripts, unittest and Node on Linux and macOS. The [project fixture](../tests/project.py) exercises a two-module repair. Dependency-heavy builds and custom runners require separate isolation and compatibility tests.
+- [JSON, MCP and ACP](integrations.md) share file selection, patch validation and verification. Use the [integration checks](testing.md#integration-and-compatibility-checks) to tell a connection from a successful repair. The [public history suite](../tests/public_history.py) replays four changes using pinned source and independent tests.
 - [Recovery](../README.md#interrupted-multi-file-writes) records the state of a multi-file apply. A macOS test interrupts a disposable CLI during replacement. This tests a process crash. A power loss or storage failure can have different effects.
 - The [terminal suite](../tests/terminal.py) checks delayed first tokens, cancellation of native launchers and their workers, unfinished streams and named session recovery.
 - The [comparison runner](testing.md) can measure solo work, one specialist, two proposals and a race. Keep extra workers opt-in. Live performance across real repositories and model combinations still needs independent measurement.
+
+## Open-source designs behind the current changes
+
+| Reference | What TotemCLI does | How to check it |
+| --- | --- | --- |
+| [Aider edit formats](https://aider.chat/docs/more/edit-formats.html) and [Git patch format](https://git-scm.com/docs/diff-format) | Accept multiple precise edits per file, a whole function for a small Python repair, or a Git text diff for local verification. Match all spans against the original. | Pipe a multi-hunk diff into [preview](integrations.md#check-an-existing-git-diff). Shift an old line and check that it fails. |
+| [Aider repository map](https://aider.chat/docs/repomap.html) | Trace static relative JS and TS imports from a selected entry point. Present the proposed file scope before a project repair. A ranked whole-repository symbol map remains future work. | Use `--plan` and `--trace` on a project with import cycles, re-exports and ignored directories. |
+| [Pi](https://github.com/earendil-works/pi) and [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt) | Allow either CLI to supply text while TotemCLI owns the selected files and acceptance checks. | Compare `pi` with `via-pi` or `pi-bolt` with `via-pi-bolt` using the [local worker runner](testing.md#compare-local-workers). |
+| [OpenCode MCP](https://opencode.ai/docs/mcp-servers/) and [Gemini CLI MCP](https://geminicli.com/docs/tools/mcp-server/) | Let another client call the verifier over stdio with no second model. Keep private guards local. | Run `tests/hosts.py` with `--scripted`. Verify actual tool calls and unchanged source. |
+| [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) and [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) | Support editors with session history and cancellation. Support MCP hosts with structured results and legacy text. | Run the [client SDK checks](testing.md#integration-and-compatibility-checks) and terminal tests for cancellation, stale files and legacy negotiation. |
 
 ## Guided project and continuity checks
 

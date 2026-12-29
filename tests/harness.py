@@ -83,7 +83,7 @@ class Stream(BaseHTTPRequestHandler):
         self.wfile.write(self.server.data)
 
 
-def configure(root, label, binary, port):
+def configure(root, label, binary, port, model_id=MODEL):
     home = root / label
     work = home / "work"
     work.mkdir(parents=True)
@@ -97,19 +97,21 @@ def configure(root, label, binary, port):
         BENCH_FIXTURE="local",
     )
     cmd = [str(binary.absolute())]
-    model = dict(id=MODEL, contextWindow=32768, maxTokens=8192)
-    if label == "pi-bolt":
+    model = dict(id=model_id, contextWindow=32768, maxTokens=8192)
+    if label in ("pi", "pi-bolt"):
         agent = home / ".pi" / "agent"
         agent.mkdir(parents=True)
         route = dict(
             baseUrl=url,
             api="openai-completions",
             apiKey="BENCH_FIXTURE",
-            models=[dict(model, name=MODEL, reasoning=False, input=["text"])],
+            models=[dict(model, name=model_id, reasoning=False, input=["text"])],
         )
         (agent / "models.json").write_text(json.dumps({"providers": {"localbench": route}}))
         cmd += ["--offline", "-p", "--no-session", "--provider", "localbench",
-                "--model", MODEL, "--thinking", "off", "--no-tools"]
+                "--model", model_id, "--thinking", "off", "--no-tools", "--no-mcp",
+                "--no-context-files", "--no-extensions", "--no-approve", "--no-skills",
+                "--no-themes", "--no-prompt-templates"]
     elif label == "dsh":
         env.update(DSH_HOME=str(home / ".dsh"), DSH_TELEMETRY_DISABLED="1")
         # Headless normally also requests a title. Match one turn, no tools.
@@ -125,7 +127,7 @@ def configure(root, label, binary, port):
         )
         patch = [
             dict(id="llm-pi-ai", config=dict(providers=dict(localbench=route))),
-            dict(id="agent-default-model", config=dict(provider="localbench", model=MODEL)),
+            dict(id="agent-default-model", config=dict(provider="localbench", model=model_id)),
         ]
         patch.extend(dict(id=name, disabled=True) for name in disabled.split())
         overlay = home / "local.yml"
@@ -133,12 +135,12 @@ def configure(root, label, binary, port):
         cmd += ["--profile", "headless", "--patch", str(overlay),
                 "--permission-mode", "read-only", "--approval-policy", "never"]
     else:
-        env.update(TOTEMCLI_NO_UPDATE_CHECK="1", TOTEMCLI_BASE_URL=url, TOTEMCLI_MODEL=MODEL)
+        env.update(TOTEMCLI_NO_UPDATE_CHECK="1", TOTEMCLI_BASE_URL=url, TOTEMCLI_MODEL=model_id)
     return cmd, env, work
 
 
 def turn(server, runner):
-    limit = 20
+    limit = 60  # Allow slow cold-start runtimes without dropping those observations.
     cmd, env, work = runner
     server.calls = []
     first = None
@@ -182,7 +184,7 @@ def turn(server, runner):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--totem", type=Path, default=ROOT / "target/release/totemcli")
-    for arg in ("baseline", "pi-bolt", "dsh"):
+    for arg in ("baseline", "pi", "pi-bolt", "dsh"):
         parser.add_argument("--" + arg, type=Path)
     parser.add_argument("-n", type=int, default=20)
     args = parser.parse_args()
@@ -190,7 +192,7 @@ def main():
         parser.error("Expected a positive repetition count")
     with tempfile.TemporaryDirectory() as folder, HTTPServer(("127.0.0.1", 0), Stream) as server:
         runners = []
-        for label in ("totem", "baseline", "pi-bolt", "dsh"):
+        for label in ("totem", "baseline", "pi", "pi-bolt", "dsh"):
             binary = getattr(args, label.replace("-", "_"))
             if binary:
                 runners.append((label, configure(Path(folder), label, binary, server.server_port)))

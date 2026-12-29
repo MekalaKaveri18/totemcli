@@ -10,11 +10,13 @@ lint:
 	bash -n examples/totemcli-aws
 
 test:
+	python3 tests/test_score.py
 	cargo test --locked --all-targets
 	cargo build --locked
 	TC_BUILD=debug python3 tests/terminal.py -v
 
 check-release:
+	python3 tests/test_score.py
 	cargo test --locked --release --all-targets
 	cargo build --locked --release
 	./target/release/totemcli --version

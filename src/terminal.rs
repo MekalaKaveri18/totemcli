@@ -388,15 +388,15 @@ impl Session {
                 }
                 menu
             }
-            "/model codex" | "/model claude" => {
-                let cli = if line.ends_with("codex") {
-                    Adapter::Codex
-                } else {
-                    Adapter::Claude
-                };
+            "/model codex" | "/model claude" | "/model pi" | "/model pi-bolt" => {
+                let cli = Adapter::ALL
+                    .into_iter()
+                    .find(|a| line.ends_with(a.program()))?;
                 let mut menu = composer::Picker::new(match cli {
                     Adapter::Codex => "Codex CLI  ·  Choose a model",
                     Adapter::Claude => "Claude Code  ·  Choose a model",
+                    Adapter::Pi => "Pi  ·  Choose a model",
+                    Adapter::PiBolt => "Pi-Bolt  ·  Choose a model",
                 });
                 menu.add("Use CLI default", format!("{line} default"));
                 let selected = self.state.settings.preferred(cli);

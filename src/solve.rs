@@ -21,16 +21,20 @@ pub(crate) enum Mode {
 
 pub fn edit_format(files: &[Source]) -> String {
     let instruction = if files.len() == 1 {
-        "Return only a JSON object with exactly two strings, before and after. Replace one unique exact nonempty substring in the supplied file. To append a function, use the last unique lines as before and repeat them followed by the new code in after. Use JSON escapes for line breaks. Do not include markdown."
+        r#"Return only a JSON object with two strings, before and after. For separate changes use {"edits":[{"before":"old text","after":"new text"}, ...]}. Match unique, exact, nonempty, non-overlapping spans of the ORIGINAL file. To append, include the last unique lines in both strings. Escape line breaks. No markdown."#
     } else {
-        r#"Return only {"edits":[{"file":1,"before":"old text","after":"new text"}]}. Use the supplied 1-based file numbers. Include one unique exact nonempty replacement per changed file and omit unchanged files. Never name a path, edit a check or include markdown."#
+        r#"Return only {"edits":[{"file":1,"before":"old text","after":"new text"}]}. Use the supplied 1-based file numbers. For separate changes repeat a file number. Match unique, exact, nonempty, non-overlapping spans of the ORIGINAL files. Omit unchanged files. Never name a path, edit a check or include markdown."#
     };
+    let instruction = format!(
+        "{instruction} Use at most {} edits in total.",
+        crate::workspace::MAX_EDITS
+    );
     if files.iter().any(|s| s.create || s.text.is_empty()) {
         format!(
             r#"{instruction} Exception for an empty file or a file flagged create=true: use an empty string for "before" and supply the entire new file in "after". Include all new files."#
         )
     } else {
-        instruction.to_owned()
+        instruction
     }
 }
 
@@ -168,7 +172,7 @@ impl Job<'_> {
             } else {
                 &system
             };
-            let answer = turn
+            let result = turn
                 .send(
                     self.session,
                     model,
@@ -180,14 +184,32 @@ impl Job<'_> {
                     crate::provider::Output::Silent,
                     || self.validate(),
                 )
-                .await?;
+                .await;
+            let answer = match result {
+                // Never parse, execute or replay a partial body. Use the one
+                // remaining checked attempt only on an explicit token cutoff.
+                Err(error)
+                    if attempt == 1
+                        && !self.tests.is_empty()
+                        && error.is::<crate::provider::OutputCutoff>() =>
+                {
+                    self.validate()?;
+                    eprintln!("  Output limit reached · retrying with a shorter answer");
+                    data["retry"] = json!({
+                        "diagnostic":"Output limit reached",
+                        "instruction":"Start again. Give the smallest complete correct solution in the requested format. No explanation, tests or examples."
+                    });
+                    continue;
+                }
+                other => other?,
+            };
             self.validate()?;
             let proposal = match signature {
                 Some(header) => function::proposal(&self.files, header, &answer),
                 None => Proposal::new(&self.files, &answer),
             };
             let diagnostic = match proposal {
-                Ok(mut proposal) => {
+                Ok(mut proposal) => 'verify: {
                     proposal.baseline_passed = baseline_passed;
                     if let Some((prior, _)) = revision {
                         ensure!(
@@ -214,9 +236,23 @@ impl Job<'_> {
                     if !self.handoff && !compact {
                         eprintln!("  {title} · checking proposed changes");
                     }
-                    let outcome =
+                    let checks =
                         verify::suite(&revised, &self.tests, visible, self.session.state.pytest)
-                            .await?;
+                            .await;
+                    // For a small function with a reproduced regression, a
+                    // non-terminating body can be replaced on the last attempt.
+                    // Do not resend that body or retry private checks.
+                    if attempt == 1
+                        && signature.is_some()
+                        && !self.session.state.pytest
+                        && checks
+                            .as_ref()
+                            .is_err_and(|e| e.is::<verify::VisibleTimeout>())
+                    {
+                        failed_files = Some(revised);
+                        break 'verify "Visible test hit its time limit. Check loop progress, iterator exhaustion and algorithm complexity.".to_owned();
+                    }
+                    let outcome = checks?;
                     if !self.handoff || !outcome.passed {
                         outcome.show_output(&self.tests[0].path, self.session.interactive);
                     }
@@ -245,6 +281,13 @@ impl Job<'_> {
                         return Ok((proposal, attempt));
                     }
                     failed_files = Some(revised);
+                    // Focus the retry on the failed proposal. The first turn
+                    // already contains the complete public contract.
+                    if attempt == 1
+                        && let Some(check) = outcome.visible_assertion(&self.tests[0])
+                    {
+                        data["failing_public_assertion"] = json!(check);
+                    }
                     format!("Test failed: {}", outcome.feedback())
                 }
                 Err(err) => format!("Rejected edit: {err:#}"),
@@ -276,7 +319,7 @@ impl Job<'_> {
                 // decisions and public checks, without either failing body.
                 data["file"]["text"] = json!(format!("{header}\n    ...\n"));
                 data["retry"] = json!({"diagnostic":diagnostic,
-                    "instruction":"Your first solution failed. Write a different edit. Derive the algorithm from the requirements."});
+                    "instruction":"Start from the signature. Identify what the failing example requires, including exact comparisons and output structure. Use a different algorithm and verify it against that example and the full contract. Return only the corrected function."});
                 continue;
             }
             signature = None;
@@ -301,6 +344,53 @@ pub fn numbered(files: &[Source]) -> serde_json::Value {
 }
 
 impl Session {
+    // Editor and JSON requests share the /solve builder and verifier.
+    // No implicit grouping, automatic writes, or model-chosen paths.
+    pub(crate) async fn scoped_proposal(
+        &self,
+        task: &str,
+        files: &[Source],
+        tests: &[Source],
+        regression: bool,
+    ) -> Result<(Proposal, usize)> {
+        ensure!(
+            !task.is_empty() && !files.is_empty(),
+            "Choose a file at startup and supply a task."
+        );
+        let baseline = if tests.is_empty() {
+            ensure!(!regression, "Use --test PATH for /solve.");
+            None
+        } else {
+            let check =
+                verify::suite(files, tests, self.state.inputs.len(), self.state.pytest).await?;
+            ensure!(
+                !regression || !check.passed,
+                "The current checks already pass."
+            );
+            ensure!(
+                !check.guard_failed,
+                "A private check failed on the original."
+            );
+            Some(check)
+        };
+        let job = Job {
+            session: self,
+            task,
+            files: files.to_vec(),
+            tests: tests.to_vec(),
+            failure: baseline
+                .filter(|c| !c.passed)
+                .map(|c| c.feedback().to_owned()),
+            handoff: false,
+            named: false,
+        };
+        job.validate()?;
+        let (mut proposal, attempts) = job.build(None, &mut Turn::default(), None).await?;
+        proposal.checked = job.tests;
+        proposal.validate_base(&self.root)?;
+        Ok((proposal, attempts))
+    }
+
     pub fn selected(&self) -> Result<Vec<Source>> {
         self.state
             .file
@@ -373,7 +463,6 @@ impl Session {
             !self.state.review_paused(),
             "Say “retry review” or “discard it” first."
         );
-        self.alternatives.clear();
         ensure!(
             self.state.proposal.is_none(),
             "Say “apply it” or “discard it” before starting another fix."
@@ -437,8 +526,7 @@ impl Session {
         let requested_path = if reviewed || conversational {
             explicit.or_else(|| {
                 self.focus().filter(|_| {
-                    !task.contains(".py")
-                        && !task.contains(".rs")
+                    !crate::workspace::plan::mentions_source(task)
                         && group.as_ref().is_none_or(|r| r.names.is_empty())
                 })
             })
@@ -668,15 +756,10 @@ impl Session {
                     } else {
                         "Comparison incomplete. Provisional result only. Retry or pin a worker."
                     };
-                    if !self.interactive {
-                        bail!("{message}");
-                    }
-                    for (name, patch) in &mut choices {
+                    for (_, patch) in &mut choices {
                         patch.checked = job.tests.clone();
-                        println!("  {} · /pick {name} to review", self.jobs.title(name));
-                        patch.show();
                     }
-                    self.alternatives = choices;
+                    self.retain_candidates(choices)?;
                     bail!("{message}");
                 }
             }
@@ -720,6 +803,7 @@ impl Session {
         } else {
             best.show();
         }
+        self.state.alternatives.clear();
         self.state.proposal = Some(best);
         Ok(())
     }

@@ -28,6 +28,8 @@ impl Speaker {
         let provider = match adapter {
             Some(Adapter::Codex) => "Codex",
             Some(Adapter::Claude) => "Claude",
+            Some(Adapter::Pi) => "Pi",
+            Some(Adapter::PiBolt) => "Pi-Bolt",
             None => PROVIDERS
                 .iter()
                 .find(|(_, _, url)| *url == base)

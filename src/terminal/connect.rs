@@ -258,7 +258,7 @@ impl Session {
         self.state.settings.backup.clear();
         self.state.exhausted.clear();
         self.choices.clear();
-        self.alternatives.clear();
+        self.state.alternatives.clear();
     }
 
     pub(super) async fn connect(&mut self, arg: &str) -> Result<()> {
@@ -338,9 +338,9 @@ impl Session {
                     .first()
                     .map(|m| m.agent.model.clone())
                     .or_else(|| {
-                        Adapter::installed()
-                            .first()
-                            .map(|c| self.state.settings.preferred(*c).to_owned())
+                        Adapter::automatic()
+                            .next()
+                            .map(|c| self.state.settings.preferred(c).to_owned())
                     })
                     .unwrap_or_default();
                 self.reset_account(next);
@@ -364,9 +364,9 @@ impl Session {
             "This session is bound to its server. Disconnect outside the checkpoint."
         );
         self.provider.disconnect()?;
-        let model = Adapter::installed()
-            .first()
-            .map_or("", |cli| self.state.settings.preferred(*cli));
+        let model = Adapter::automatic()
+            .next()
+            .map_or("", |cli| self.state.settings.preferred(cli));
         self.reset_account(model.to_owned());
         self.model_source = "API disconnected";
         println!("  Disconnected · use /connect or /model to choose a worker.");

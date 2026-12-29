@@ -15,6 +15,8 @@ use tokio::{
 
 #[path = "cargo_check.rs"]
 mod cargo_check;
+#[path = "verify_container.rs"]
+mod container;
 
 pub struct Check {
     pub passed: bool,
@@ -24,6 +26,26 @@ pub struct Check {
 }
 
 impl Check {
+    // A traceback can identify a line in an already selected *visible* check.
+    // Never forward traceback text, runtime values, or a lookup outside that
+    // exact file. This is a hint only, never part of the acceptance decision.
+    pub fn visible_assertion<'a>(&self, entry: &'a Source) -> Option<&'a str> {
+        if self.passed || self.guard_failed || !entry.path.ends_with(".py") {
+            return None;
+        }
+        let prefix = format!("File \"{}\", line ", entry.path);
+        let line = self.output.lines().rev().find_map(|row| {
+            row.trim_start()
+                .strip_prefix(&prefix)?
+                .split_once(", in ")?
+                .0
+                .parse::<usize>()
+                .ok()
+        })?;
+        let text = entry.text.lines().nth(line.checked_sub(1)?)?.trim();
+        (text.starts_with("assert ") && text.len() <= 512 && !text.ends_with('\\')).then_some(text)
+    }
+
     // Runner output is untrusted local data, even when the test is public.
     // Send only fixed categories to a repair worker, never stdout or stderr.
     pub fn feedback(&self) -> &'static str {
@@ -292,7 +314,7 @@ const COMPILER: &str = r#"
 (deny process-exec (subpath (param "WORK")))
 "#;
 
-fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>) -> Command {
+fn sandbox(work: &Path, program: &Path, runtime: &Path) -> Command {
     let build = work.join(".build");
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.current_dir(work)
@@ -311,6 +333,11 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>
     ] {
         cmd.arg("-D").arg(format!("{key}={}", value.display()));
     }
+    cmd
+}
+
+fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>) -> Command {
+    let mut cmd = sandbox(work, program, runtime);
     let rules = if let Some(clang) = compiler {
         // Hosted macOS runners use versioned Xcode bundles. Scope compiler
         // reads to the active developer directory, never all of Applications.
@@ -329,8 +356,43 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>
     cmd
 }
 
+fn isolated_node(work: &Path) -> Result<Command> {
+    let program = executable("node")?.canonicalize()?;
+    let mut cmd = sandbox(work, &program, &program);
+    // Homebrew links the Node executable to versioned shared libraries.
+    // Permit dylibs, not a read of the entire package manager prefix.
+    let mut rules = format!(
+        r##"{RULES}
+(allow file-read* file-map-executable
+    (regex #"^/(opt/homebrew|usr/local)/(opt|Cellar)/[^/]+/([^/]+/)?lib/[^/]+[.]dylib$"))
+(allow file-read-metadata (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar")
+    (subpath "/usr/local/opt") (subpath "/usr/local/Cellar"))
+"##
+    );
+    // Node realpaths each ancestor during module resolution. Keep the
+    // directory names out of the sandbox program itself.
+    for (i, ancestor) in work.ancestors().skip(1).enumerate() {
+        cmd.arg("-D").arg(format!("P{i}={}", ancestor.display()));
+        rules.push_str(&format!(
+            "(allow file-read-metadata (literal (param \"P{i}\")))\n"
+        ));
+    }
+    cmd.env("OPENSSL_CONF", "/dev/null")
+        .arg("-p")
+        .arg(rules)
+        .arg(program);
+    Ok(cmd)
+}
+
+fn challenge() -> Result<String> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("Cannot initialize check channel"))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(nonce)))
+}
+
 enum Proof<'a> {
     Python(&'a str, bool),
+    Node(&'a str),
     Rust,
     Compiler,
     Cargo,
@@ -372,7 +434,7 @@ fn rust_count(output: &str) -> Option<usize> {
 async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<Check> {
     #[cfg(unix)]
     cmd.process_group(0);
-    if matches!(proof, Proof::Python(..)) {
+    if matches!(proof, Proof::Python(..) | Proof::Node(..)) {
         cmd.stdin(Stdio::piped());
     }
     let child = cmd
@@ -382,7 +444,7 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         .context("Sandbox unavailable. Refusing unsandboxed verification.")?;
     let mut worker = crate::native::Worker(child);
     let child = &mut worker.0;
-    if let Proof::Python(marker, _) = proof {
+    if let Proof::Python(marker, _) | Proof::Node(marker) = proof {
         // Consume the challenge before loading any selected files. Never put it
         // in the command line, environment, source tree or test diagnostics.
         child
@@ -417,6 +479,30 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
     // An imported module can terminate Python successfully before the checks run.
     let mut evidence = String::new();
     let stdout = match proof {
+        Proof::Node(marker) => {
+            let (text, result) = stdout.rsplit_once(marker).with_context(|| {
+                format!(
+                    "Node.js check setup failed or the runner stopped early ({status}). {}",
+                    stderr.chars().take(600).collect::<String>()
+                )
+            })?;
+            let mut fields = result.split_whitespace();
+            let expected = if status.success() { "pass" } else { "fail" };
+            ensure!(
+                fields.next() == Some(expected),
+                "Inconsistent Node.js check result"
+            );
+            let count = fields
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .context("Invalid Node.js test count")?;
+            ensure!(
+                fields.next().is_none() && (!status.success() || count > 0),
+                "Incomplete Node.js test result"
+            );
+            evidence = format!("Node.js tests {count}");
+            text
+        }
         Proof::Python(marker, pytest) if status.success() => {
             let (text, counts) = stdout
                 .rsplit_once(marker)
@@ -502,6 +588,19 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
     })
 }
 
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+
+// Only the visible entry point has this marker. Guard deadlines and setup
+// errors must remain distinct from feedback that can reach a worker.
+#[derive(Debug)]
+pub(crate) struct VisibleTimeout;
+
+impl std::fmt::Display for VisibleTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Test exceeded {} seconds", CHECK_LIMIT.as_secs())
+    }
+}
+
 pub async fn suite(
     sources: &[Source],
     inputs: &[Source],
@@ -509,7 +608,9 @@ pub async fn suite(
     pytest: bool,
 ) -> Result<Check> {
     let (shared, guards) = inputs.split_at(visible);
-    let mut primary = verify(sources, shared, pytest).await?;
+    let mut primary = tokio::time::timeout(CHECK_LIMIT, run(sources, shared, pytest))
+        .await
+        .context(VisibleTimeout)??;
     for (i, guard) in guards.iter().enumerate() {
         // Do not place guard files in the primary test sandbox or include
         // their output in diagnostics that might reach a worker.
@@ -532,33 +633,91 @@ pub async fn suite(
 }
 
 async fn check(sources: &[Source], inputs: &[Source]) -> Result<Check> {
-    verify(sources, inputs, false).await
-}
-
-async fn verify(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Check> {
-    ensure!(
-        cfg!(target_os = "macos"),
-        "Isolated test execution currently requires macOS"
-    );
-    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs, pytest))
+    tokio::time::timeout(CHECK_LIMIT, run(sources, inputs, false))
         .await
-        .context("Test exceeded 30 seconds")?
+        .with_context(|| format!("Test exceeded {} seconds", CHECK_LIMIT.as_secs()))?
 }
 
 async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Check> {
     let test = inputs.first().context("Specify a test entry point")?;
+    let image = container::image()?;
+    let node = crate::workspace::javascript::supported(&test.path);
+    ensure!(
+        !test.path.ends_with(".tsx") && !test.path.ends_with(".jsx"),
+        "JSX and TSX are supported for editing and tracing. Use a node:test entry that needs no JSX transform."
+    );
+    ensure!(
+        cfg!(target_os = "macos") || image.is_some(),
+        "Isolated checks require macOS or a local TOTEMCLI_VERIFY_IMAGE for Python and Node.js"
+    );
+    ensure!(
+        image.is_none() || !pytest && (node || test.path.ends_with(".py")),
+        "Container verification supports Python scripts, unittest and node:test only"
+    );
     let dir = tempfile::tempdir()?;
-    let work = dir.path().canonicalize()?;
+    let mut work = dir.path().canonicalize()?;
+    if image.is_some() {
+        // The parent remains private on the host. Only this subdirectory is
+        // exposed read-only to the unprivileged container user.
+        work.push("checks");
+        fs::create_dir(&work)?;
+    }
     fs::create_dir(work.join(".build"))?;
     for input in inputs.iter().chain(sources) {
         let path = work.join(&input.path);
+        ensure!(
+            Path::new(&input.path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "Invalid check path"
+        );
         fs::create_dir_all(path.parent().unwrap())?;
         fs::File::create_new(&path)
             .context("Duplicate test, input or source file")?
             .write_all(input.text.as_bytes())?;
+        #[cfg(unix)]
+        if image.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&work))
+            {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+            }
+        }
     }
-    let entry = work.join(&test.path);
+    let root = if image.is_some() {
+        Path::new("/checks")
+    } else {
+        &work
+    };
+    let entry = root.join(&test.path);
+    if node {
+        let mut cmd = match &image {
+            Some(id) => container::command(&work, id, "node")?,
+            None => isolated_node(&work)?,
+        };
+        let marker = challenge()?;
+        cmd.args(["--no-addons", "--no-warnings", "--permission"])
+            .arg(format!("--allow-fs-read={}", root.display()))
+            .args(["-e", include_str!("node_check.cjs")])
+            .arg(entry);
+        let mut checked = capture(&mut cmd, 1, Proof::Node(&marker)).await?;
+        checked.output = checked.output.replace(&format!("{}/", root.display()), "");
+        return Ok(checked);
+    }
     if test.path.ends_with(".py") {
+        let marker = challenge()?;
+        if let Some(id) = image {
+            let mut cmd = container::command(&work, &id, "python3")?;
+            cmd.args(["-I", "-S", "-B", "-c", include_str!("check.py")])
+                .arg(entry);
+            let mut checked = capture(&mut cmd, 1, Proof::Python(&marker, false)).await?;
+            checked.output = checked.output.replace("/checks/", "");
+            return Ok(checked);
+        }
         let mut py = executable("python3")?.canonicalize()?;
         if py == Path::new("/usr/bin/python3") {
             py = tool_path("/usr/bin/xcrun", &["--find", "python3"], &work)
@@ -580,10 +739,6 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
         let mut cmd = isolated(&work, program, runtime, None);
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce)
-            .map_err(|_| anyhow::anyhow!("Cannot initialize check channel"))?;
-        let marker = format!("{:032x}", u128::from_ne_bytes(nonce));
         let script = if pytest {
             fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
             cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
@@ -634,7 +789,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         let mut runner = isolated(&work, &bin, &work, None);
         return capture(runner.arg("--test-threads=1"), 101, Proof::Rust).await;
     }
-    bail!("Use a Python or Rust test file or the root Cargo.toml")
+    bail!("Use Python, Rust, node:test (JavaScript or TypeScript) or the root Cargo.toml")
 }
 
 #[cfg(all(test, target_os = "macos"))]

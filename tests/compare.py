@@ -183,11 +183,13 @@ def native(model):
     return [*args, "-"]
 
 
-def run(case, kind, cli, model):
+def run(case, kind, cli, model, *, grade_cli=None):
     name, goal, source, visible, hidden = case
     routed = kind == "routed"
     task = "Fix solution.py. " + goal
     row = dict(case=name, harness=kind, passed=False)
+    if model:
+        row["model"] = model
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         code, checks = root / "solution.py", root / "checks.py"
@@ -196,7 +198,7 @@ def run(case, kind, cli, model):
         checks.write_text(tests)
         clean = environment(False)
         flags = ["--file", code.name, "--test", checks.name]
-        check = [cli, "--check", *flags]
+        check = [grade_cli or cli, "--check", *flags]
         baseline = call(check, root, clean)
         if baseline.returncode == 0 or "Failed checks.py" not in baseline.stderr:
             raise RuntimeError(
@@ -302,6 +304,10 @@ def main():
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--baseline", type=Path,
+        help="Compare two TotemCLI builds with the same worker, alternating order per case",
+    )
+    mode.add_argument(
         "--delegation",
         action="store_true",
         help="Compare solo, pinned Python, team and race modes without a router",
@@ -325,6 +331,10 @@ def main():
     cli = opts.cli.resolve()
     if not cli.is_file():
         parser.error("Build TotemCLI first with cargo build --release --locked.")
+    if opts.baseline:
+        opts.baseline = opts.baseline.resolve()
+        if not opts.baseline.is_file() or opts.baseline == cli or not opts.model:
+            parser.error("Use a distinct --baseline binary and a pinned --model.")
     if opts.rounds < 1:
         parser.error("Use at least one round.")
     try:
@@ -344,13 +354,19 @@ def main():
         if opts.delegation
         else (["routed"] if opts.router else []) + ["totemcli", "codex"]
     )
+    if opts.baseline:
+        arms = ["baseline", "totemcli"]
     results = {arm: [] for arm in arms}
     cases = [case for case in CASES if not opts.case or case[0] == opts.case]
     for rep in range(opts.rounds):
         for i, case in enumerate(cases):
             offset = (i + rep) % len(arms)
             for arm in arms[offset:] + arms[:offset]:
-                row = run(case, arm, cli, opts.model)
+                if arm == "baseline":
+                    row = run(case, "totemcli", opts.baseline, opts.model, grade_cli=cli)
+                    row["harness"] = arm
+                else:
+                    row = run(case, arm, cli, opts.model)
                 row["round"] = rep + 1
                 results[arm].append(row)
                 emit(row)
