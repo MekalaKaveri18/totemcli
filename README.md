@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.5.1
+  ✦  TotemCLI  v0.6.0
      ~/workspace
 
                                           ⢀⣀
@@ -29,20 +29,21 @@ TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask
 
 [Quick start](#quick-start) · [Integrations](docs/integrations.md) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [MIT license](LICENSE)
 
-**In this checkout** you can [check a patch without an account](docs/integrations.md#try-it-without-an-account), [generate a config for your client](docs/integrations.md#generate-a-client-config) or use TotemCLI as an ACP editor agent. Build with `cargo build --locked --release` and run `target/release/totemcli --capabilities`. The published 0.5.1 binaries predate these features.
+**New in 0.6.0** You can [check a patch without an account](docs/integrations.md#try-it-without-an-account), [generate a config for your client](docs/integrations.md#generate-a-client-config) or use TotemCLI as an ACP editor agent. Run `totemcli --capabilities` to inspect your installation.
 
 [Contributors](CONTRIBUTORS.md) · [@brandontautuan](https://github.com/brandontautuan) · [@gauravch-code](https://github.com/gauravch-code) · [@deva670](https://github.com/deva670)
 
 ## Quick start
 
-With Node.js and npm, run `npx totemcli@latest` inside your project. To keep both `totem` and `totemcli` on your PATH, install globally.
+For 0.6.0, install the [GitHub release](https://github.com/brandontautuan/totemcli/releases/tag/v0.6.0) with npm. This installs both `totem` and `totemcli` on your PATH.
 
 ```sh
-npm install -g totemcli@latest
+npm install -g https://github.com/brandontautuan/totemcli/releases/download/v0.6.0/totemcli-0.6.0.tgz
+totemcli --version
 totem
 ```
 
-The npm package contains native Rust binaries for macOS and Linux on arm64 and x64. It runs without an install script or a model download.
+The archive contains native Rust binaries for macOS and Linux on arm64 and x64. It runs without an install script or a model download. For a one-off run of the npm registry version, use `npx totemcli@latest`. Check the version first because GitHub and npm publish separately.
 
 ### Updates
 

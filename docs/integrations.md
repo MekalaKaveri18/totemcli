@@ -1,6 +1,6 @@
 # Connect TotemCLI to your tools
 
-This guide covers the source build. The published 0.5.1 binaries predate these interfaces. Build with `cargo build --locked --release`, then set `TC="$PWD/target/release/totemcli"`. Run `"$TC" --capabilities` to inspect this build. It reports executables on PATH and compiled features. It does not test logins, optional runtimes, or server access.
+These interfaces require TotemCLI 0.6.0 or later. For an [installed release](../README.md#quick-start), set `TC="$(command -v totemcli)"`. To use a source checkout, build with `cargo build --locked --release` and set `TC="$PWD/target/release/totemcli"`. The examples below default to the source build. Run `"$TC" --capabilities` to inspect available executables and compiled features. It does not test logins, optional runtimes, or server access.
 
 | If you want to… | Use | What reaches a model |
 | --- | --- | --- |
@@ -14,10 +14,10 @@ This guide covers the source build. The published 0.5.1 binaries predate these i
 
 ## Try it without an account
 
-The following example requires the macOS verifier with Python 3 or the [optional container](#use-a-local-container). Run it from the checkout. The new directory contains only this example.
+The following example requires the macOS verifier with Python 3 or the [optional container](#use-a-local-container). Use the installed command or set `TC` to the absolute path of your build. The new directory contains only this example.
 
 ```sh
-TC="$PWD/target/release/totemcli"
+TC="${TC:-$(command -v totemcli)}"
 (
   set -eu
   example=$(mktemp -d)
@@ -108,7 +108,7 @@ The example assumes an existing local model and a server supporting all three ro
 The [config helper](../examples/client_config.py) prints a scoped snippet after confirming the CLI can open the selected files and answer over stdio. Use a trusted build. Run the first two assignments in this checkout and then move to the project you want to share.
 
 ```sh
-TC="$PWD/target/release/totemcli"
+TC="${TC:-$PWD/target/release/totemcli}"
 helper="$PWD/examples/client_config.py"
 cd /path/to/project
 python3 "$helper" codex --cli "$TC" --file maths.py --test checks.py --guard extra.py

@@ -4,9 +4,12 @@ Use Codex, Claude Code and your own models from one terminal. Review a proposed 
 
 ## Start in a project
 
-    npx totemcli@latest
+    totemcli --version
+    totemcli
 
-For a permanent install, run `npm install --global totemcli` and start with `totemcli` or `totem`. The package contains the native Rust binaries for macOS and Linux on Apple Silicon, Intel and 64-bit ARM. No Rust installation, postinstall script or model download is required.
+Install [TotemCLI 0.6.0](https://github.com/brandontautuan/totemcli/releases/tag/v0.6.0) with `npm install --global https://github.com/brandontautuan/totemcli/releases/download/v0.6.0/totemcli-0.6.0.tgz`. The package contains native Rust binaries for macOS and Linux on arm64 and x64. No Rust installation, postinstall script or model download is required.
+
+- **Preview a patch.** Run `totemcli --capabilities` to inspect your build. [Try a patch without an account](https://github.com/brandontautuan/totemcli/blob/v0.6.0/docs/integrations.md#try-it-without-an-account) or use MCP and ACP from your editor. JSON and editor previews leave your originals unchanged.
 
 - **Control writes.** Interactive edits write workspace files by default, including untested edits when no checks are selected. Press **Shift+Tab** or use `/permissions ask` to review each diff first. Use `/default` to save your choice. Desktop and MCP controls stay separate.
 - **Choose a model.** Run /model, pick Codex or Claude Code and select a version. Or use /model claude sonnet or /model codex followed by an exact ID. Run /default to save your settings.
@@ -16,6 +19,6 @@ For a permanent install, run `npm install --global totemcli` and start with `tot
 - **Control sharing.** Fresh interactive sessions can use the other installed coding CLI when a usage limit is reached. A switch can share the task, selected files, pending diff, goals, decisions and latest instruction with that provider and incur charges. Use `/backup off` and `/default` to disable automatic retries. Pick a fixed model to stay with one provider.
 - **Get updates.** An interactive session highlights new releases in green. Use `/update` for instructions, or run `npm install -g totemcli@latest` in your shell. Set `TOTEMCLI_NO_UPDATE_CHECK=1` to skip the background npm metadata request.
 
-Use your own accounts. No hosted router, credentials or weights are included. Some features, including isolated verification and desktop control, require macOS.
+Use your own accounts. No hosted router, credentials or weights are included. Desktop control requires macOS. For isolated verification on Linux, [select a trusted local Docker image](https://github.com/brandontautuan/totemcli/blob/v0.6.0/docs/integrations.md#use-a-local-container).
 
 [Full guide](https://github.com/brandontautuan/totemcli#readme) · [MIT license](https://github.com/brandontautuan/totemcli/blob/main/LICENSE)
