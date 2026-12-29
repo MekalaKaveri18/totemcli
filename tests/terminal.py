@@ -267,15 +267,21 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         )
 
     def run_cli(self, *args, success=True):
+        timeout = 5
+        if "--check" in args:
+            # Keep the 5 s startup allowance in addition to the CLI's 30 s
+            # deadline for each check, including separate runs for local guards.
+            timeout += 30 * (1 + args.count("--guard"))
+        if "TOTEMCLI_VERIFY_IMAGE" in self.env or "Cargo.toml" in args:
+            # A Cargo repair compiles the original and proposal separately.
+            timeout = max(timeout, 65)
         proc = subprocess.run(
             [CLI, *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
             text=True,
-            # A Cargo repair compiles the original and the proposal separately.
-            # Leave room for both verifier deadlines on a busy test host.
-            timeout=65 if "TOTEMCLI_VERIFY_IMAGE" in self.env or "Cargo.toml" in args else 5,
+            timeout=timeout,
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
