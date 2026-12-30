@@ -1,6 +1,7 @@
 //! Terminal startup and composer. No provider calls or filesystem scans.
 use std::{env, io::IsTerminal};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub mod mark;
 
@@ -67,19 +68,29 @@ pub fn fit(s: &str, n: usize) -> String {
     if n == 0 {
         return String::new();
     }
+    if s.len() <= n && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return s.to_owned();
+    }
     let mut text = String::new();
     let mut used = 0;
-    for ch in s.chars().filter(|c| !c.is_control()) {
-        let width = ch.width().unwrap_or(0);
+    let mut last = 0;
+    for cluster in s.graphemes(true) {
+        if cluster.chars().any(char::is_control) {
+            continue;
+        }
+        let width = cluster.width();
         if used + width > n {
-            while used >= n && !text.is_empty() {
-                used -= text.pop().unwrap().width().unwrap_or(0);
+            if used == n {
+                text.truncate(last);
             }
             text.push('…');
             break;
         }
+        if width > 0 {
+            last = text.len();
+        }
         used += width;
-        text.push(ch);
+        text.push_str(cluster);
     }
     text
 }
@@ -232,6 +243,24 @@ pub fn welcome(columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_never_splits_an_emoji_or_a_combining_sequence() {
+        for cluster in ["e\u{301}", "👩🏾‍💻", "🇺🇸", "👨‍👩‍👧‍👦", "🧑🏾‍🎨", "🏳️‍🌈", "⚙️"]
+        {
+            let width = cluster.width();
+            assert_eq!(fit(cluster, width), cluster);
+            let label = format!("{cluster}abc");
+            assert_eq!(fit(&label, width + 1), format!("{cluster}…"));
+            assert_eq!(fit(&label, width), "…");
+            for room in 0..=8 {
+                let s = fit(&label, room);
+                assert!(s.width() <= room);
+                assert!(s.is_empty() || s == "…" || s.starts_with(cluster));
+            }
+        }
+        assert_eq!(fit("a\tb\rc\nd\x1be", 5), "abcde");
+    }
 
     #[test]
     fn header_and_composer_fit_a_resized_terminal() {

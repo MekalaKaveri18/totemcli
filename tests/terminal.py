@@ -4171,6 +4171,29 @@ else:
         self.assertEqual(len(self.server.calls), 2)
         self.quit(m, proc, b"\x03\x03")
 
+    def test_live_edit_graphemes_before_worker_completion(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.first_token = threading.Event()
+        self.server.first_token.set()
+        self.server.code = ["sample"]
+        m, proc, prompt = self.interactive(columns=48)
+        prompt()
+        self.wizard(m, b"paced code\r", "sample")
+        line = "A🇵🇹e\u0301👩🏽‍💻Z"
+        self.wizard(m, line.encode(), line)
+        self.wizard(m, b"\x1b[D\x7f", "A🇵🇹e\u0301Z")
+        self.wizard(m, b"\x1b[H\x1b[C\x1b[3~", "Ae\u0301Z")
+        self.wizard(m, b"\x1b[C!", "Ae\u0301!Z")
+        self.server.release.set()
+        self.wizard(m, b"", "\x1b[?2004h")
+        self.assertEqual(len(self.server.calls), 1)
+        os.write(m, b"+\r")
+        self.assertIn("ok ✓", prompt(wait_for="ok ✓"))
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(json.loads(messages[-1]["content"])["task"], "Ae\u0301!+Z")
+        self.quit(m, proc)
+
     def test_live_typing_paste_spans_worker_completion_without_submitting(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"

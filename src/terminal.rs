@@ -1111,6 +1111,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     };
     bind_palette(&mut editor);
     let mut initial = String::new();
+    let mut initial_cursor = None;
     let mut review_prompt = None;
     let mut desktop = crate::computer::Desktop::default();
     // A nested approval or connection prompt can receive the wake-up signal.
@@ -1132,7 +1133,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             "  ❯ "
         };
         editor.helper().unwrap().palette.reset();
-        let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
+        // Preserve the insertion point when a reply ends mid-edit.
+        let sides = initial.split_at(initial_cursor.take().unwrap_or(initial.len()));
+        let mut raw = match editor.readline_with_initial(prompt, sides) {
             Ok(line) if !stopping() => line,
             Ok(_) | Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
                 editor.helper().unwrap().logo.close();
@@ -1647,7 +1650,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             eprintln!("\n  Interrupted locally. Remote execution may continue.");
         }
         session.images.clear();
-        initial = session.jobs.take_draft();
+        let (saved, cursor) = session.jobs.take_draft();
+        initial = saved;
+        initial_cursor = Some(cursor);
         if desktop_model.is_some_and(|model| model != session.state.model) {
             desktop = crate::computer::Desktop::default();
             eprintln!("  Model changed · desktop detached. Use /computer use APP to reconnect.");
@@ -1696,6 +1701,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         if matches!(&outcome, Some(Err(error)) if error.is::<crate::summon::MissingTask>()) {
             println!("  What should the agents work on?");
             initial = format!("{line} ");
+            initial_cursor = None;
             continue;
         }
         updates.announce(decorated);
