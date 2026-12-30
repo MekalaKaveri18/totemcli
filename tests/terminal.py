@@ -213,6 +213,9 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
     cli = CLI
 
     def setUp(self):
+        # Fixtures should be private even on hosts with a collaborative
+        # umask. Explicitly insecure permissions are tested separately.
+        self.addCleanup(os.umask, os.umask(0o077))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "project"
@@ -1041,6 +1044,40 @@ class Terminal(Preferences, PoolTests, McpTests, NodeTests, BridgeTests, Provide
         self.assertEqual(
             [call[1]["model"] for call in self.server.calls], ["personal", "coder"]
         )
+
+    def test_shared_profile_requires_private_writes_before_dispatch(self):
+        profile = self.root / "agents.json"
+        for mode in (0o664, 0o602):
+            with self.subTest(mode=oct(mode)):
+                profile.chmod(mode)
+                proc = subprocess.run([self.cli, "hello"], cwd=self.root, env=self.env,
+                                      capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("TOTEMCLI_AGENTS", proc.stderr)
+                self.assertIn("group or other", proc.stderr)
+                self.assertNotIn(str(self.root), proc.stderr)
+                self.assertNotIn("Keep this local", proc.stderr)
+                self.assertEqual(profile.stat().st_mode & 0o777, mode)
+                self.assertEqual(self.server.calls, [])
+        profile.chmod(0o600)
+        self.run_cli("hello")
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_invalid_agent_config_hides_parser_input_and_refuses_links(self):
+        profile = self.root / "agents.json"
+        profile.write_text('"private-profile-contents"')
+        for reason in ("line 1", "regular settings file"):
+            proc = subprocess.run([self.cli, "hello"], cwd=self.root, env=self.env,
+                                  capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("TOTEMCLI_AGENTS", proc.stderr)
+            self.assertIn(reason, proc.stderr)
+            self.assertNotIn(str(self.root), proc.stderr)
+            self.assertNotIn("private-profile-contents", proc.stderr)
+            self.assertFalse(self.server.calls)
+            if not profile.is_symlink():
+                target = profile.rename(self.root / "personal.json")
+                profile.symlink_to(target)
 
     def test_renamed_settings_and_agent_limit_keep_private_profile_local(self):
         self.env["TOTEMCLI_BASE_URL"] = self.env["TOTEMCODE_BASE_URL"]
