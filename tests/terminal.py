@@ -3206,6 +3206,11 @@ time.sleep(12)
         self.assertIn("left * right", prompt("/edit fix"))
         self.assertIn("/check pending", prompt("/test checks.py"))
         self.assertIn("Pending diff failed", prompt("/check pending"))
+        shown = prompt("/diff")
+        self.assertNotIn("Apply this change?", shown)
+        self.assertIn("/check pending", shown)
+        self.assertIn("/check pending", prompt("yes"))
+        self.assertEqual(len(self.server.calls), 1)
         self.quit(master, proc)
         master, proc, prompt = self.interactive("--resume", "pending")
         self.assertIn("test failed", prompt())
@@ -3216,6 +3221,9 @@ time.sleep(12)
         original = checks.read_text()
         checks.write_text("import unittest\nunittest.main()\n")
         self.assertIn("No active unittest", prompt("/check pending"))
+        shown = prompt("/diff")
+        self.assertNotIn("Apply this change?", shown)
+        self.assertIn("failed or incomplete", shown)
         self.assertIn("pending test failed", prompt("/apply"))
         checks.write_text(original)
         self.assertIn("Pending diff passed", prompt("/check pending"))
@@ -4557,6 +4565,151 @@ else:
         body = self.server.calls[0][1]["messages"][-1]["content"]
         self.assertEqual(json.loads(body)["task"], "a normal prompt")
         self.quit(master, proc)
+
+    def test_preview_mode_locks_edit_application_for_this_process(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        capabilities = json.loads(self.run_cli("--capabilities"))
+        self.assertTrue(capabilities["edits"]["previewOnly"])
+        m, p, ask = self.interactive("--file", "add.rs")
+        self.assertIn("Preview only", ask())
+        result = ask("/edit fix addition")
+        self.assertIn("left + right", result)
+        self.assertNotIn("Apply this change?", result)
+        self.assertIn("Preview only", result)
+        self.assertIn("Untested change", result)
+        self.assertIn("Preview only", ask("y"))
+        for message in ("/apply", "apply it", "/permissions auto", "\x1b[Z/status"):
+            self.assertIn("Preview only", ask(message))
+            self.assertEqual(self.file.read_text(), self.original)
+        self.assertIn("left + right", ask("/diff"))
+        self.assertIn("No pending changes", ask("/discard"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_preview_mode_preserves_recovery_files(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        inputs = self.interrupted_apply()
+        prior = [p.read_bytes() for p in inputs]
+        self.assertIn("+++ b/src/b.py", self.run_cli("--recover", "diff"))
+        m, p, ask = self.interactive()
+        self.assertIn("Preview only", ask())
+        report = ask("/recover status")
+        self.assertIn("applied · src/a.py", report)
+        self.assertIn("Preview only", report)
+        self.assertNotIn("finish to complete", report)
+        for verb in ("undo", "finish", "keep"):
+            self.run_cli("--recover", verb, success=False)
+            self.assertIn("Preview only", ask("/recover " + verb))
+            self.assertEqual([p.read_bytes() for p in inputs], prior)
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_mode_invalid_policy_does_not_authorize_recovery(self):
+        self.assertFalse(json.loads(self.run_cli("--capabilities"))["edits"]["previewOnly"])
+        inputs = self.interrupted_apply()
+        prior = [p.read_bytes() for p in inputs]
+        for mode in ("preview ", "PREVIEW", "", "read"):
+            self.env["TOTEMCLI_PERMISSIONS"] = mode
+            self.run_cli("--capabilities", success=False)
+            self.run_cli("--recover", "finish", success=False)
+            self.assertEqual([p.read_bytes() for p in inputs], prior)
+        self.assertFalse(self.server.calls)
+
+    def test_preview_mode_ignores_toggles_and_keeps_saved_default(self):
+        self.env.update(HOME=str(self.root.parent), TOTEMCLI_PERMISSIONS="auto")
+        m, p, ask = self.interactive()
+        ask()
+        ask("/default")
+        self.quit(m, p)
+        self.env.update(TOTEMCLI_PERMISSIONS="preview", TOTEMCLI_MOTION="off")
+        self.env.pop("NO_COLOR")
+        m, p, ask = self.interactive("--file", "add.rs", columns=86)
+        self.assertIn("Preview only", ask())
+        report = ask("/permissions")
+        self.assertIn("Preview only", report)
+        self.assertNotIn("Write workspace changes", report)
+        self.assertIn("Preview only", ask("\x1b[Z/status"))
+        self.assertIn("Preview only", ask("/edit fix addition"))
+        self.assertEqual(self.file.read_text(), self.original)
+        ask("/discard")
+        self.quit(m, p)
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Auto edits", ask())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_changed_guard_and_source_invalidate_pending_status(self):
+        source = self.root / "maths.py"
+        source.write_text("def add(left, right): return left - right\n")
+        (self.root / "check.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        guard = self.root / "private.py"
+        guard.write_text("from maths import add\nassert add(7,4)==11\n")
+        m, p, ask = self.interactive("--file", source.name, "--test", "check.py",
+                                     "--guard", guard.name)
+        ask()
+        ask("/solve fix addition")
+        self.assertIn("Pending edit · test passed", ask("/status"))
+        for path in (guard, source):
+            original = path.read_text()
+            path.write_text(original + "# new input\n")
+            shown = ask("/status")
+            self.assertIn("Pending edit · inputs changed", shown)
+            self.assertNotIn("test passed", shown)
+            self.assertNotIn("Apply this change?", ask("/diff"))
+            self.assertIn("Inputs changed", ask("yes"))
+            self.assertEqual(path.read_text(), original + "# new input\n")
+            path.write_text(original)
+            self.assertIn("Pending edit · test passed", ask("/status"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_small_screen_search_keeps_command_local(self):
+        m, p, ask = self.interactive(columns=29)
+        ask()
+        frame = self.wizard(m, b"/?permissions", "› /permissions")
+        self.assertNotRegex(frame, rb"\x1b\[[0-9;]*m")
+        self.wizard(m, b"\r", "❯ /permissions")
+        self.assertIn("Ask first", ask("\x1b\x1b/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_small_screen_welcome_keeps_policy_and_model_on_screen(self):
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        self.env.update(TOTEMCLI_PERMISSIONS="preview", TOTEMCODE_MODEL="qwen3:4b-instruct")
+        m, p, ask = self.interactive("--file", "add.rs", columns=20)
+        start = ask()
+        self.assertIn("Preview only  /?", start)
+        self.assertIn("qwen3:4b-instruct", start)
+        for line in start.splitlines():
+            if "\x1b" not in line:
+                self.assertLess(len(line), 20, line)
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_only_shortcuts_describe_the_process_policy(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        m, p, ask = self.interactive(columns=86)
+        ask()
+        self.assertIn("patch writes locked", ask("/help permissions"))
+        self.assertIn("Disabled in this process", ask("/help apply"))
+        self.assertIn("interrupted edit with status or diff", ask("/help recover"))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_preview_only_approval_notice_wraps_at_word_boundaries(self):
+        self.env.update(TOTEMCLI_PERMISSIONS="preview")
+        for width in (20, 29, 54):
+            with self.subTest(columns=width):
+                m, p, ask = self.interactive("--file", "add.rs", columns=width)
+                ask()
+                text = ask("/edit fix addition")
+                lines = text.split("Untested change\r\n", 1)[-1].split("\x1b[?2004h", 1)[0].splitlines()
+                self.assertEqual(" ".join(" ".join(lines).split()), "Preview only · /diff or /discard")
+                self.assertTrue(all(len(line)<width for line in lines), lines)
+                self.assertEqual(self.file.read_text(), self.original)
+                self.quit(m, p)
+        self.assertEqual(len(self.server.calls), 3)
 
     def test_ui_search_is_local_and_requires_a_second_submit(self):
         self.env.pop("NO_COLOR")

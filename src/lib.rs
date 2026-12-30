@@ -187,7 +187,11 @@ pub fn footer(columns: usize, status: &str, hint: &str) -> String {
 // Apply color only after measuring terminal cells. Keep the plain label
 // visible for terminals with custom palettes or limited color contrast.
 pub fn highlight_mode(line: &str) -> String {
-    for (label, color) in [("Ask first", "36"), ("Auto edits", "33")] {
+    for (label, color) in [
+        ("Ask first", "36"),
+        ("Auto edits", "33"),
+        ("Preview only", "36"),
+    ] {
         if let Some(rest) = line
             .strip_prefix("    ")
             .and_then(|s| s.strip_prefix(label))

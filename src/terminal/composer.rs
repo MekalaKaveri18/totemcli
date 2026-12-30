@@ -26,30 +26,38 @@ pub(super) struct Permissions(Arc<AtomicUsize>);
 impl Permissions {
     pub fn set(&self, ask: bool) {
         if self.ask() != ask {
-            self.toggle();
+            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn ask(&self) -> bool {
-        self.auto_revision().is_none()
+        // Preserve the saved preference even in a preview-only process.
+        !self.0.load(Ordering::Relaxed).is_multiple_of(2)
     }
 
     // Even revisions grant Auto. A round trip through Ask revokes the
     // in-flight request even when Auto is on again by the time it finishes.
     pub fn auto_revision(&self) -> Option<usize> {
         let revision = self.0.load(Ordering::Relaxed);
-        revision.is_multiple_of(2).then_some(revision)
+        (!crate::workspace::preview_only() && revision.is_multiple_of(2)).then_some(revision)
     }
 
     pub fn toggle(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        if !crate::workspace::preview_only() {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn status(&self, model: &str, width: usize) -> String {
-        if model.is_empty() {
+        let locked = crate::workspace::preview_only();
+        if model.is_empty() && !locked {
             return String::new();
         }
-        let shortcut = if width >= 55 { " ⇧Tab" } else { "" };
+        let shortcut = if width >= 55 && !locked {
+            " ⇧Tab"
+        } else {
+            ""
+        };
         let mode = super::edit_label(self.ask());
         let room = width.saturating_sub(9 + mode.width() + shortcut.width());
         // Prefer the actual recipient and any backup over default values.
@@ -353,6 +361,19 @@ impl Palette {
             return;
         }
         let selected = state.1;
+        if width < 32 {
+            // One row for a narrow split pane. Never shorten a command name.
+            let item = items[selected];
+            let count = format!("  {}/{}", selected + 1, items.len());
+            let remaining = width.saturating_sub(item.name.width() + 5);
+            let suffix = if remaining >= count.width() {
+                count.as_str()
+            } else {
+                ""
+            };
+            write!(out, "\n  › {}{suffix}", item.name).unwrap();
+            return;
+        }
         let page = if rows == 0 {
             7
         } else {
@@ -470,7 +491,7 @@ impl Hinter for Shortcuts {
             self.palette.reset();
         }
         if !self.decorated {
-            if notice.is_none() && commands::eligible(line) && pos == line.len() && columns() >= 32
+            if notice.is_none() && commands::eligible(line) && pos == line.len() && columns() >= 20
             {
                 let mut text = String::new();
                 self.palette
@@ -485,6 +506,10 @@ impl Hinter for Shortcuts {
         let mut text = String::new();
         if width < 32 {
             self.logo.refresh(size, line, &status, &mut text);
+            if width >= 20 && notice.is_none() && commands::eligible(line) && pos == line.len() {
+                self.palette.render(line, width, size.1, &mut text, false);
+                return (!text.is_empty()).then_some(Guide(text));
+            }
             return notice.map(|message| Guide(format!("\n    {message}")));
         }
         let mut action = if line.is_empty() {
@@ -533,7 +558,11 @@ impl Hinter for Shortcuts {
             for row in [
                 "@       agents          /       commands",
                 "Tab     complete        ↑ ↓     history",
-                "Shift+Tab    toggle edit permissions",
+                if crate::workspace::preview_only() {
+                    "Preview only    patch writes disabled"
+                } else {
+                    "Shift+Tab    toggle edit permissions"
+                },
                 capture,
                 "Esc ×2  clear draft     Ctrl+C ×2  exit",
             ] {

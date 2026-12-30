@@ -50,14 +50,22 @@ static INDEX: LazyLock<Vec<Command>> = LazyLock::new(|| {
                 "/clear chat" | "/swarm auto" => usage,
                 _ => usage.split_whitespace().next().unwrap(),
             };
-            let description = if name == "/help" {
-                "Browse by task · /help WORD to filter · /help all for details"
-            } else {
-                description
+            let description = match name {
+                "/help" => "Browse by task · /help WORD to filter · /help all for details",
+                "/permissions" if crate::workspace::preview_only() => {
+                    "Preview only · patch writes locked for this process"
+                }
+                "/apply" if crate::workspace::preview_only() => {
+                    "Disabled in this process · /diff to review"
+                }
+                "/recover" if crate::workspace::preview_only() => {
+                    "Inspect an interrupted edit with status or diff"
+                }
+                _ => description,
             };
             let aliases = match name {
                 "/quit" => "leave exit",
-                "/permissions" => "write mode ask first",
+                "/permissions" => "write mode ask first preview only",
                 "/open" => "attach source",
                 "/diff" => "preview changes patch",
                 "/discard" => "cancel pending edit",
@@ -211,7 +219,14 @@ fn guide(query: &str, columns: usize, styled: bool) -> String {
     }
     out.push('\n');
     for (a, b) in [
-        ("Shift+Tab  edit permissions", "Ctrl+V  paste image"),
+        (
+            if crate::workspace::preview_only() {
+                "Preview only  edits locked"
+            } else {
+                "Shift+Tab  edit permissions"
+            },
+            "Ctrl+V  paste image",
+        ),
         ("Esc twice  clear draft", "Ctrl+C twice  exit"),
     ] {
         if columns < 55 {
