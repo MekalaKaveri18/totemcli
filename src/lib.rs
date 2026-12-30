@@ -1,4 +1,4 @@
-//! Monochrome startup and composer. No provider calls or filesystem scans.
+//! Terminal startup and composer. No provider calls or filesystem scans.
 use std::{env, io::IsTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -8,6 +8,11 @@ pub fn styled() -> bool {
     std::io::stdout().is_terminal()
         && env::var_os("NO_COLOR").is_none()
         && env::var("TERM").as_deref() != Ok("dumb")
+}
+
+/// Keep the shell history on screen in split panes and embedded terminals.
+pub fn compact() -> bool {
+    env::var("TOTEMCLI_UI").as_deref() == Ok("compact")
 }
 
 pub fn columns() -> usize {
@@ -34,6 +39,7 @@ pub fn dimensions() -> (usize, usize) {
 pub fn start_page() {
     #[cfg(unix)]
     if styled()
+        && !compact()
         && let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
         && (16..=300).contains(&size.ws_row)
     {
@@ -51,7 +57,7 @@ const MARK: [&str; 7] = [
     "    ⢿⡿⠁",
 ];
 
-const WORD: [&str; 3] = [
+pub const WORD: [&str; 3] = [
     "⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀",
     "⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧",
     " ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿",
@@ -146,7 +152,7 @@ pub fn placeholder(status: &str) -> &'static str {
 // The preview and height-only resizes share the editor's empty composer.
 pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
     let label = empty_prompt(columns, placeholder(status));
-    let footer = footer(columns, status, shortcuts(columns));
+    let footer = highlight_mode(&footer(columns, status, shortcuts(columns)));
     let top = rows.saturating_sub(3);
     format!("\x1b[{top};1H{DOCK_PROMPT}{DOCK_HINT}{label}\x1b[0m\n{BAR}\x1b[0m\n{footer}")
 }
@@ -154,7 +160,9 @@ pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
 pub fn masthead(columns: usize, project: &str) -> String {
     let path = folder(project, columns.saturating_sub(7));
     let version = env!("CARGO_PKG_VERSION");
-    format!("\n  ✦  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n")
+    format!(
+        "\n  \x1b[1;36m✦\x1b[0m  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n"
+    )
 }
 
 pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
@@ -174,6 +182,20 @@ pub fn footer(columns: usize, status: &str, hint: &str) -> String {
         return format!("    {label}");
     }
     format!("    {label}{}{hint}", " ".repeat(pad))
+}
+
+// Apply color only after measuring terminal cells. Keep the plain label
+// visible for terminals with custom palettes or limited color contrast.
+pub fn highlight_mode(line: &str) -> String {
+    for (label, color) in [("Ask first", "36"), ("Auto edits", "33")] {
+        if let Some(rest) = line
+            .strip_prefix("    ")
+            .and_then(|s| s.strip_prefix(label))
+        {
+            return format!("    \x1b[1;{color}m{label}\x1b[0m{rest}");
+        }
+    }
+    line.to_owned()
 }
 
 pub fn welcome(columns: usize) -> String {

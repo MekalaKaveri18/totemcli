@@ -135,7 +135,7 @@ impl Draft {
             (visible, hint, pos)
         };
         let top = rows - 3;
-        let status = footer(cols, model, hint);
+        let status = totemcli::highlight_mode(&footer(cols, model, hint));
         let caret = pos + 5;
         let page = format!(
             "\x1b[{top};1H{DOCK_PROMPT}{label}\x1b[0m\n{BAR}\x1b[0m\n{status}\x1b[{};{caret}H",

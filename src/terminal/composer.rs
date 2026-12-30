@@ -1,6 +1,6 @@
 //! These guides live in the editor's hint area. They vanish on submit and
 //! cannot become part of a completion, draft, history entry or worker request.
-use super::{HELP, Shortcuts};
+use super::{Shortcuts, commands};
 use rustyline::{
     Cmd, ConditionalEventHandler, Context, Event, EventContext, RepeatCount,
     highlight::CmdKind,
@@ -50,7 +50,23 @@ impl Permissions {
             return String::new();
         }
         let shortcut = if width >= 55 { " ⇧Tab" } else { "" };
-        format!("{}{shortcut}  {model}", super::edit_label(self.ask()))
+        let mode = super::edit_label(self.ask());
+        let room = width.saturating_sub(9 + mode.width() + shortcut.width());
+        // Prefer the actual recipient and any backup over default values.
+        let mut summary = model.to_owned();
+        if model.width() > room {
+            let mut fields: Vec<_> = model.split("  ·  ").collect();
+            for field in ["balanced", "solo"] {
+                if summary.width() <= room {
+                    break;
+                }
+                if let Some(pos) = fields.iter().skip(1).position(|s| *s == field) {
+                    fields.remove(pos + 1);
+                    summary = fields.join("  ·  ");
+                }
+            }
+        }
+        format!("{mode}{shortcut}  {summary}")
     }
 }
 
@@ -232,21 +248,35 @@ impl Picker {
         };
         self.items.get(active)?;
         let mut text = String::new();
-        text.push('\n');
         let rows = dimensions().1;
         let page = if rows == 0 {
             12
         } else {
-            rows.saturating_sub(8).clamp(3, 12)
+            rows.saturating_sub(9).clamp(1, 12)
         };
-        let start = (active + 1).saturating_sub(page);
+        let count = self.items.len();
+        let start = active
+            .saturating_sub(page / 2)
+            .min(count.saturating_sub(page));
+        let digits = count.to_string().len();
+        let index = format!("{}/{}", active + 1, count);
+        let heading = fit(self.title, width.saturating_sub(8 + index.len()));
+        write!(
+            text,
+            "\n    \x1b[1;36m{heading}\x1b[0m  \x1b[2m{index}\x1b[0m"
+        )
+        .unwrap();
         for (i, (label, _)) in self.items.iter().enumerate().skip(start).take(page) {
             let key = i + 1;
-            let label = fit(label, width.saturating_sub(10));
+            let label = fit(label, width.saturating_sub(9 + digits));
             if i == active {
-                write!(text, "\n  › \x1b[7m {key} \x1b[0m  \x1b[1m{label}\x1b[0m").unwrap();
+                write!(
+                    text,
+                    "\n  › \x1b[7m {key:<digits$} \x1b[0m  \x1b[1m{label}\x1b[0m"
+                )
+                .unwrap();
             } else {
-                write!(text, "\n     {key}   {label}").unwrap();
+                write!(text, "\n     {key:<digits$}   {label}").unwrap();
             }
         }
         let keys = if width >= 42 {
@@ -254,17 +284,7 @@ impl Picker {
         } else {
             "Enter select   Esc back"
         };
-        if page < self.items.len() {
-            write!(
-                text,
-                "\n\n     \x1b[2m{}/{}   ↑↓ move   Enter select\x1b[0m",
-                active + 1,
-                self.items.len()
-            )
-            .unwrap();
-        } else {
-            write!(text, "\n\n     \x1b[2m{keys}\x1b[0m").unwrap();
-        }
+        write!(text, "\n    \x1b[2m{keys}\x1b[0m").unwrap();
         Some(text)
     }
 }
@@ -302,28 +322,12 @@ impl Palette {
     pub fn reset(&self) {
         *self.0.lock().unwrap() = Default::default();
     }
-    fn matches(&self, line: &str) -> Vec<(&'static str, &'static str)> {
-        if !line.starts_with('/') || line.contains(char::is_whitespace) {
-            return vec![];
-        }
-        let mut items = HELP
-            .lines()
-            .filter_map(|row| {
-                let (name, rest) = row.trim_start().split_once(' ')?;
-                (name.starts_with('/') && name.starts_with(line))
-                    .then_some((name, rest.trim_start()))
-            })
-            .collect::<Vec<_>>();
-        items.sort_by_key(|(name, _)| *name != line);
-        items
-    }
-
     pub fn choice(&self, line: &str) -> Option<&'static str> {
         let state = self.0.lock().unwrap();
         if state.0 != line {
             return None;
         }
-        self.matches(line).get(state.1).map(|&(name, _)| name)
+        commands::matches(line).get(state.1).map(|cmd| cmd.name)
     }
 
     fn render(&self, line: &str, width: usize, rows: usize, out: &mut String, styled: bool) {
@@ -332,53 +336,83 @@ impl Palette {
             state.0 = line.to_owned();
             state.1 = 0;
         }
-        let items = self.matches(line);
+        let items = commands::matches(line);
+        let search = line.starts_with("/?");
         if items.is_empty() {
+            if search {
+                write!(
+                    out,
+                    "\n    {}",
+                    fit(
+                        "No matches · try a shorter keyword",
+                        width.saturating_sub(5)
+                    )
+                )
+                .unwrap();
+            }
             return;
         }
         let selected = state.1;
         let page = if rows == 0 {
             7
         } else {
-            rows.saturating_sub(8).clamp(3, 7)
+            rows.saturating_sub(9).clamp(1, 7)
         };
-        let start = (selected + 1).saturating_sub(page);
-        for (i, &(name, rest)) in items.iter().enumerate().skip(start).take(page) {
-            let hint = rest
-                .split_once("  ")
-                .map_or(rest, |(_, text)| text.trim_start());
-            let hint = fit(hint, width.saturating_sub(21));
-            if !styled {
-                let marker = if i == selected { "›" } else { " " };
-                write!(out, "\n  {marker}  {name:<12}   {hint}").unwrap();
-            } else if i == selected {
-                write!(out, "\n  › \x1b[7m {name:<12} \x1b[0m  {hint}").unwrap();
-            } else {
-                write!(out, "\n     {name:<12}   \x1b[2m{hint}\x1b[0m").unwrap();
-            }
-        }
-        if !styled {
-            write!(
-                out,
-                "\n    {}/{}   ↑↓ move   Tab fill",
-                selected + 1,
-                items.len()
-            )
-            .unwrap();
-            return;
-        }
-        let keys = if width >= 53 {
-            "↑↓ move   Tab fill   Enter select"
+        let start = selected
+            .saturating_sub(page / 2)
+            .min(items.len().saturating_sub(page));
+        let left = if width < 50 { 2 } else { 3 };
+        let label_width = if width < 50 { 12 } else { 16 };
+
+        let (accent, dim, reset) = if styled {
+            ("\x1b[1;36m", "\x1b[2m", "\x1b[0m")
         } else {
-            "↑↓ move   Tab fill"
+            ("", "", "")
+        };
+        let title = if search { "Command search" } else { "Commands" };
+        let hint = if !search && width >= 46 {
+            "    /? search"
+        } else {
+            ""
         };
         write!(
             out,
-            "\n    \x1b[2m{}/{}   {keys}\x1b[0m",
+            "\n    {accent}{title}{reset}  {dim}{}/{}{hint}{reset}",
             selected + 1,
             items.len()
         )
         .unwrap();
+        for (i, cmd) in items.iter().enumerate().skip(start).take(page) {
+            let name = if label_width >= 16 {
+                cmd.usage
+            } else {
+                cmd.name
+            };
+            let space = width.saturating_sub(left + label_width.max(name.width()) + 6);
+            let description = fit(cmd.description, space);
+            let gap = " ".repeat(left);
+            if i == selected && styled {
+                write!(
+                    out,
+                    "\n{gap}›\x1b[7m {name:<label_width$} \x1b[0m  {description}"
+                )
+                .unwrap();
+            } else {
+                let mark = if i == selected { "›" } else { " " };
+                write!(
+                    out,
+                    "\n{gap}{mark} {name:<label_width$}   {dim}{description}{reset}"
+                )
+                .unwrap();
+            }
+        }
+        let keys = match (search, width) {
+            (true, 48..) => "↑↓ move   Tab or Enter fill   Esc ×2 clear",
+            (true, _) => "↑↓ move   Enter fill",
+            (false, 53..) if styled => "↑↓ move   Tab fill   Enter select",
+            _ => "↑↓ move   Tab fill",
+        };
+        write!(out, "\n    {dim}{keys}{reset}").unwrap();
     }
 }
 
@@ -387,7 +421,7 @@ impl ConditionalEventHandler for Palette {
         if ctx.pos() != ctx.line().len() || !ctx.line().starts_with('/') {
             return None;
         }
-        let count = self.matches(ctx.line()).len();
+        let count = commands::matches(ctx.line()).len();
         let mut state = self.0.lock().unwrap();
         if state.0 != ctx.line() || count == 0 {
             return None;
@@ -432,11 +466,12 @@ impl Hinter for Shortcuts {
         } else {
             self.draft.notice()
         };
-        if !line.starts_with('/') || line.contains(char::is_whitespace) {
+        if !commands::eligible(line) || pos != line.len() {
             self.palette.reset();
         }
         if !self.decorated {
-            if notice.is_none() && line.starts_with('/') && pos == line.len() && columns() >= 32 {
+            if notice.is_none() && commands::eligible(line) && pos == line.len() && columns() >= 32
+            {
                 let mut text = String::new();
                 self.palette
                     .render(line, columns(), dimensions().1, &mut text, false);
@@ -454,6 +489,8 @@ impl Hinter for Shortcuts {
         }
         let mut action = if line.is_empty() {
             totemcli::shortcuts(width)
+        } else if line.starts_with('/') {
+            "Enter run"
         } else {
             "Enter send"
         };
@@ -463,11 +500,13 @@ impl Hinter for Shortcuts {
         {
             text = menu;
             if line.is_empty() {
-                label = fit(picker.title, width - 5);
+                label = fit("Type a number or use ↑↓", width - 5);
             }
             action = "Enter select";
         } else if line.is_empty() {
-            label = if self.follow_up {
+            label = if let Some(review) = self.review {
+                fit(&format!("/diff  Pending · {review}"), width - 5)
+            } else if self.follow_up {
                 "Ask a follow-up…".into()
             } else {
                 totemcli::empty_prompt(width, totemcli::placeholder(&self.status))
@@ -518,10 +557,13 @@ impl Hinter for Shortcuts {
             } else {
                 "Tab complete"
             };
-        } else if line.starts_with('/') && pos == line.len() && !line.contains(char::is_whitespace)
-        {
+        } else if commands::eligible(line) && pos == line.len() {
             self.palette.render(line, width, size.1, &mut text, true);
-            action = "Tab complete";
+            action = if line.starts_with("/?") {
+                "Search only"
+            } else {
+                "Tab complete"
+            };
         }
         if let Some(notice) = notice {
             text = format!("\n    {}", fit(&notice, width - 6));
@@ -560,9 +602,14 @@ impl Hinter for Shortcuts {
             }
         };
         if docked {
-            write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();
+            write!(
+                text,
+                "\n{BAR}\x1b[0m\n{}",
+                totemcli::highlight_mode(&status)
+            )
+            .unwrap();
         } else {
-            write!(text, "\n\x1b[2m{status}\x1b[0m").unwrap();
+            write!(text, "\n{}", totemcli::highlight_mode(&status)).unwrap();
         }
         (!text.is_empty()).then_some(Guide(text))
     }

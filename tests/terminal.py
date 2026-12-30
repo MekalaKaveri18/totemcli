@@ -4558,6 +4558,67 @@ else:
         self.assertEqual(json.loads(body)["task"], "a normal prompt")
         self.quit(master, proc)
 
+    def test_ui_search_is_local_and_requires_a_second_submit(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, ask = self.interactive("--file", "add.rs", columns=84)
+        ask()
+        self.wizard(master, b"/?check pending", "1/2")
+        self.wizard(master, b"\r", "❯ /check")
+        self.wizard(master, b"\x1b\x1b", "What should we build?")
+        self.wizard(master, b"/?sessions\t", "❯ /sessions")
+        self.wizard(master, b"\x1b\x1b", "What should we build?")
+        self.wizard(master, b"/?exit\r", "❯ /quit")
+        self.assertIsNone(proc.poll())
+        self.assertIn("Agent · solo", ask("\x1b\x1b/status"))
+        self.assertIn("No matches.", ask("/?zzzynothing"))
+        self.assertIn("/guard PATH", ask("/help regression"))
+        self.assertIn("/help WORD", ask("/help"))
+        self.assertIn("--capabilities", ask("/help all"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_ui_pending_diff_and_pasted_search_never_apply(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, ask = self.interactive("--file", "add.rs", columns=90)
+        ask()
+        self.assertIn("/diff  Pending · untested", ask("/edit fix addition"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.wizard(master, b"\x1b[200~/?apply\x1b[201~\r", "❯ /apply")
+        self.assertIn("Pending edit · untested", ask("\x1b\x1b/status"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(master, proc)
+
+    def test_ui_plain_palette_and_keyword_navigation(self):
+        master, proc, ask = self.interactive(columns=55)
+        ask()
+        first = self.wizard(master, b"/?clear chat", "› /clear chat")
+        self.assertNotRegex(first, rb"\x1b\[[0-9;]*m")
+        self.wizard(master, b"\x1b[B", "2/")
+        self.wizard(master, b"\x1b[A", "1/")
+        self.wizard(master, b"\t", "❯ /clear chat")
+        self.assertIn("Agent · solo", ask("\x1b\x1b/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_ui_compact_mode_keeps_scroll_and_shortcuts(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_UI"] = "compact"
+        master, proc, ask = self.interactive(columns=98)
+        start = ask()
+        self.assertIn("TotemCLI", start)
+        self.assertNotIn("\x1b[H", start)
+        self.assertNotIn("\x1b[38;1H", start)
+        self.assertNotIn("⣀⣿⣇⡀", start)
+        self.assertIn("Ask first", start)
+        self.assertIn("Command search", ask("/?zzzynothing"))
+        self.assertIn("Workspace", ask("/status"))
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
     def test_welcome_spin_on_resize_preserves_draft_and_stops_after_submit(self):
         self.env.pop("NO_COLOR")
         self.env.pop("TOTEMCODE_ROUTER_URL")

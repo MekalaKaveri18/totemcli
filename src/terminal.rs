@@ -1,4 +1,5 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
+pub(crate) mod commands;
 mod composer;
 mod connect;
 pub(crate) mod highlight;
@@ -7,8 +8,9 @@ mod live;
 mod motion;
 pub(crate) mod reply;
 mod speaker;
+mod start;
 mod update;
-use crate::{HELP, Session, images, native::Adapter, provider::clean, split, summon};
+use crate::{Session, images, native::Adapter, provider::clean, split, summon};
 use anyhow::{Result, ensure};
 pub(crate) use motion::before_reply;
 use rustyline::{
@@ -39,6 +41,7 @@ struct Shortcuts {
     palette: composer::Palette,
     status: String,
     follow_up: bool,
+    review: Option<&'static str>,
     just_selected: bool,
     committing: std::cell::Cell<bool>,
     exit: composer::Exit,
@@ -128,13 +131,7 @@ fn editor(
     logo: motion::Logo,
     decorated: bool,
 ) -> Result<Editor<Shortcuts, MemHistory>> {
-    let words: Vec<_> = HELP
-        .lines()
-        .filter_map(|line| {
-            let first = line.split_whitespace().next()?;
-            first.starts_with('/').then(|| first.to_string())
-        })
-        .collect();
+    let words = commands::names().map(str::to_owned).collect();
     let agents = agent_hints(session);
     let config = Config::builder()
         .color_mode(if decorated {
@@ -196,6 +193,7 @@ fn editor(
         palette: composer::Palette::default(),
         status: String::new(),
         follow_up: false,
+        review: None,
         just_selected: false,
         committing: std::cell::Cell::new(false),
         exit,
@@ -204,6 +202,24 @@ fn editor(
         draft: draft.clone(),
     }));
     Ok(editor)
+}
+
+// Keep paths, URLs and model names intact in scrollback. Wrap on word
+// boundaries when available, letting the terminal handle a single long token.
+fn status_line(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut result = String::from("  ");
+    let mut used = 2;
+    for word in text.split_inclusive(' ') {
+        if used > 4 && used + word.trim_end().width() >= width {
+            result.truncate(result.trim_end().len());
+            result.push_str("\n    ");
+            used = 4;
+        }
+        result.push_str(word);
+        used += word.width();
+    }
+    result
 }
 
 fn edit_label(ask: bool) -> &'static str {
@@ -543,7 +559,8 @@ impl Session {
             ));
         }
         if let Some(file) = &self.state.file {
-            details.push(format!("  file · {}", clean(file)));
+            let prefix = if decorated { "     " } else { "  " };
+            details.push(format!("{prefix}file · {}", clean(file)));
         }
         details.extend(self.selection());
         if !decorated {
@@ -562,6 +579,15 @@ impl Session {
             clean(&project.to_string_lossy()).into_owned(),
             details,
             updates,
+            if self.state.proposal.is_some() || self.state.review_paused() {
+                start::Start::Review
+            } else if self.state.model.is_empty() {
+                start::Start::Setup
+            } else if self.state.file.is_some() {
+                start::Start::File
+            } else {
+                start::Start::Ready
+            },
         )
     }
 
@@ -591,42 +617,85 @@ impl Session {
         } else {
             model
         };
-        println!(
-            "  {}  ·  {}  ·  {mode}",
-            clean(name),
-            crate::native::describe(model)
-        );
-        println!(
-            "  {provider}  ·  {}",
-            clean(self.state.file.as_deref().unwrap_or("no file attached"))
-        );
-        println!("  Selected by {}", self.model_source);
-        println!(
-            "  {}  ·  Shift+Tab to change edit permissions",
-            edit_label(self.state.settings.ask_edits)
-        );
-        println!(
-            "  Agent · {} · {} context",
+        let file = clean(self.state.file.as_deref().unwrap_or("no file attached"));
+        let worker = crate::native::describe(model);
+        let access = edit_label(self.state.settings.ask_edits);
+        let width = totemcli::columns();
+        let styled = self.interactive && totemcli::styled() && width >= 32;
+        let line = |text: &str| {
+            if styled {
+                println!("{}", status_line(text, width));
+            } else {
+                println!("  {text}");
+            }
+        };
+        if styled {
+            let group = if self.state.team.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  {mode}")
+            };
+            println!("  \x1b[1;36mSession\x1b[0m  {}{group}", clean(name));
+            line(&format!("Model     {worker}"));
+            line(&format!("Provider  {}", clean(provider)));
+            line(&format!("Source    {}", self.model_source));
+            line(&format!("Edits     {access}  ·  Shift+Tab"));
+        } else {
+            println!("  {}  ·  {worker}  ·  {mode}", clean(name));
+            println!("  {}  ·  {file}", clean(provider));
+            println!("  Selected by {}", self.model_source);
+            println!("  {access}  ·  Shift+Tab to change edit permissions");
+        }
+        line(&format!(
+            "Agent · {} · {} context",
             self.agent_label(),
             self.state.settings.window.name()
-        );
-        println!("  {}", self.memory_status());
+        ));
+        if styled {
+            line(&format!("Backup    {}", self.backup_label()));
+            println!("\n  \x1b[1;36mWorkspace\x1b[0m");
+            line(&format!("File      {file}"));
+            if self.state.inputs.is_empty() {
+                line("Checks    none selected · /test PATH");
+            }
+        }
+        line(self.memory_status());
         if self.auto_review {
-            println!("  Auto review · this session");
+            line("Auto review · this session");
         }
         if let Some(path) = self.focus() {
-            println!("  Discussing · {} (read only)", clean(path));
+            line(&format!("Discussing · {} (read only)", clean(path)));
         }
         if self.provider.uses_tunnel() {
-            println!("  AWS router on demand · /route or @auto connects");
+            line("AWS router on demand · /route or @auto connects");
         } else if self.provider.router.is_some() {
-            println!("  External router configured for @auto");
+            line("External router configured for @auto");
         }
-        println!("  Backup {}", self.backup_label());
+        if !styled {
+            println!("  Backup {}", self.backup_label());
+        }
         for detail in self.selection() {
-            println!("{detail}");
+            line(detail.trim_start());
         }
     }
+
+    fn review_label(&self) -> Option<&'static str> {
+        if self.state.review_paused() {
+            return Some("review paused");
+        }
+        self.state.proposal.as_ref().map(|patch| {
+            if patch.check_failed {
+                "test failed or incomplete"
+            } else if patch.checked.is_empty() {
+                "untested"
+            } else if patch.baseline_passed {
+                "existing checks passed"
+            } else {
+                "test passed"
+            }
+        })
+    }
+
     fn selection(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(link) = &self.mcp {
@@ -663,16 +732,7 @@ impl Session {
             lines.push(
                 "  Review paused · retry review   ·   show the diff   ·   discard it".to_owned(),
             );
-        } else if let Some(patch) = &self.state.proposal {
-            let status = if patch.check_failed {
-                "test failed or incomplete"
-            } else if patch.checked.is_empty() {
-                "untested"
-            } else if patch.baseline_passed {
-                "existing checks passed"
-            } else {
-                "test passed"
-            };
+        } else if let Some(status) = self.review_label() {
             lines.push(format!(
                 "  Pending edit · {status} · show the diff   ·   discard it"
             ));
@@ -1022,6 +1082,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 || session.state.proposal.is_some()
                 || session.state.review_paused();
             helper.status = session.summary(helper.follow_up);
+            helper.review = session.review_label();
             // Menu and file-drop erasures must reach the terminal before
             // rustyline paints the next prompt through its own writer.
             std::io::Write::flush(&mut std::io::stdout())?;
@@ -1083,6 +1144,17 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 initial = raw;
                 continue;
             }
+        }
+        // Searching is always local. Even an exact match needs another
+        // deliberate submission before it can run, including from a paste.
+        if let Some(query) = raw.strip_prefix("/?") {
+            initial.clear();
+            if let Some(command) = choice {
+                initial.push_str(command);
+            } else {
+                commands::help(query.trim());
+            }
+            continue;
         }
         if let Some(command) = choice
             && raw != command

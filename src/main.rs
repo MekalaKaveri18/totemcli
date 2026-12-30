@@ -735,7 +735,7 @@ impl Session {
                 self.clear_last_check();
                 self.status();
             }
-            "/help" | "/" => println!("{HELP}"),
+            "/help" | "/" => terminal::commands::help(arg),
             "/settings" => {
                 self.status();
                 println!(
