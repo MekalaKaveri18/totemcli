@@ -1720,7 +1720,7 @@ fn launch(starting: &mut Option<bridge::Operation>) -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                output_line(HELP)?;
+                output_line(terminal::commands::reference())?;
                 return Ok(());
             }
             "-V" | "--version" => {

@@ -214,7 +214,7 @@ pub fn highlight_mode(line: &str) -> String {
 }
 
 pub fn welcome(columns: usize) -> String {
-    let rich = styled() && columns >= 32;
+    let rich = styled() && !compact() && columns >= 32;
     let mut text = header(columns, "~/workspace", rich);
     if rich {
         let example = "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code";
@@ -260,6 +260,22 @@ mod tests {
             }
         }
         assert_eq!(fit("a\tb\rc\nd\x1be", 5), "abcde");
+    }
+
+    #[test]
+    fn mode_colors_keep_the_permission_name_visible() {
+        for (name, color) in [
+            ("Ask first", "36"),
+            ("Auto edits", "33"),
+            ("Preview only", "36"),
+        ] {
+            let line = format!("    {name} · /help");
+            assert_eq!(
+                super::highlight_mode(&line),
+                format!("    \x1b[1;{color}m{name}\x1b[0m · /help")
+            );
+        }
+        assert_eq!(super::highlight_mode("Ask first"), "Ask first");
     }
 
     #[test]

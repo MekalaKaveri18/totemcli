@@ -1,4 +1,4 @@
-//! Welcome actions for both the animated and the compact layout.
+//! Full-screen welcome actions, with or without artwork.
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 

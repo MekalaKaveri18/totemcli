@@ -1239,6 +1239,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 && edit_answer(raw.trim(), false).is_none()
             {
                 println!("{}", status_line(reason, totemcli::columns()));
+                review_prompt = last_review;
                 continue;
             }
             if pasted && (answer.is_some() || matches!(raw.trim(), "/apply" | "/discard")) {

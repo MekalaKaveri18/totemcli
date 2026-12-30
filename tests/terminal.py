@@ -4056,8 +4056,8 @@ else:
     def test_colored_code_review_and_plain_patches(self):
         del self.env["NO_COLOR"]
         master, proc, prompt = self.interactive("--file", "add.rs", columns=106)
-        # Monochrome chrome uses emphasis only. Color is reserved for code.
-        self.assertNotRegex(prompt(), r"\x1b\[(?:[34][0-9]|9[0-9])m")
+        # Reserve the patch's red and green for the diff itself.
+        self.assertNotRegex(prompt(), r"\x1b\[38;5;(?:114|210)m")
         review = prompt("/edit repair")
         self.assertIn("\x1b[38;5;114madd.rs\x1b[0m", review)
         self.assertIn("\x1b[38;5;114m+1\x1b[0m", review)
@@ -4599,6 +4599,9 @@ else:
         self.assertIn("Preview only", result)
         self.assertIn("Untested change", result)
         self.assertIn("Preview only", ask("y"))
+        for reply in ("yes", "n", "no"):
+            self.assertIn("Preview only", ask(reply))
+        self.assertEqual(len(self.server.calls), 1)
         for message in ("/apply", "apply it", "/permissions auto", "\x1b[Z/status"):
             self.assertIn("Preview only", ask(message))
             self.assertEqual(self.file.read_text(), self.original)
@@ -4653,10 +4656,23 @@ else:
         self.assertIn("Preview only", ask("/edit fix addition"))
         self.assertEqual(self.file.read_text(), self.original)
         ask("/discard")
+        ask("/default")
         self.quit(m, p)
         del self.env["TOTEMCLI_PERMISSIONS"]
         m, p, ask = self.interactive(columns=86)
         self.assertIn("Auto edits", ask())
+        ask("/permissions ask")
+        ask("/default")
+        self.quit(m, p)
+        self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Preview only", ask())
+        ask("/permissions auto")
+        ask("/default")
+        self.quit(m, p)
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        m, p, ask = self.interactive(columns=86)
+        self.assertIn("Ask first", ask())
         self.quit(m, p)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
@@ -4710,11 +4726,18 @@ else:
 
     def test_preview_only_shortcuts_describe_the_process_policy(self):
         self.env["TOTEMCLI_PERMISSIONS"] = "preview"
+        self.assertIn("patch writes locked", self.run_cli("--help"))
         m, p, ask = self.interactive(columns=86)
         ask()
         self.assertIn("patch writes locked", ask("/help permissions"))
         self.assertIn("Disabled in this process", ask("/help apply"))
         self.assertIn("interrupted edit with status or diff", ask("/help recover"))
+        self.assertIn("Propose changes without writing", ask("/help edit"))
+        guide = ask("/help all")
+        self.assertIn("Preview only", guide)
+        self.assertNotIn("Toggle Auto edits", guide)
+        self.assertNotIn("Write the reviewed changes", guide)
+        self.assertNotIn("finish, undo or keep", guide)
         self.assertFalse(self.server.calls)
         self.quit(m, p)
 
@@ -4865,7 +4888,7 @@ else:
         self.assertNotIn(b"\x1b7", redrawn.replace(b"\x1b7\x1b[41;1H", b""))
         self.quit(master, proc, b"\x03\x03")
 
-    def test_motion_opt_out_keeps_the_monochrome_header(self):
+    def test_motion_opt_out_keeps_the_still_header(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
         master, proc, prompt = self.interactive(columns=160)

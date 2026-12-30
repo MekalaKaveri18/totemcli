@@ -37,31 +37,52 @@ const GROUPS: &[(&str, &str)] = &[
     ),
 ];
 
+const DESCRIPTION: usize = "  /check [pending] ".len();
+
+// Keep --help, /help all and the local command search on the same policy.
+pub(crate) fn reference() -> &'static str {
+    if !crate::workspace::preview_only() {
+        return HELP;
+    }
+    static PREVIEW: LazyLock<String> = LazyLock::new(|| {
+        let mut out = String::new();
+        for row in HELP.lines() {
+            let usage = row.get(..DESCRIPTION).unwrap_or("");
+            let text = match usage.trim() {
+                "/settings" => "Change model, agent, context and backup",
+                "/permissions" => "Preview only · patch writes locked for this process",
+                "Shift+Tab" => "Disabled in preview mode",
+                "/edit TASK" => "Propose changes without writing to the selected files",
+                "/apply" => "Disabled in this process · /diff to review",
+                "/recover" => "Inspect an interrupted edit with status or diff",
+                _ => {
+                    writeln!(out, "{row}").unwrap();
+                    continue;
+                }
+            };
+            writeln!(out, "{usage}{text}").unwrap();
+        }
+        out
+    });
+    PREVIEW.trim_end()
+}
+
 static INDEX: LazyLock<Vec<Command>> = LazyLock::new(|| {
-    // The description column starts after the widest usage, "/check [pending]".
-    let col = "  /check [pending] ".len();
-    HELP.lines()
+    reference()
+        .lines()
         .filter(|row| row.starts_with("  /"))
         .filter_map(|row| {
-            let (usage, description) = row.split_at_checked(col)?;
+            let (usage, description) = row.split_at_checked(DESCRIPTION)?;
             let usage = usage.trim();
             // Preserve literal subcommands so "clear chat" never expands to "clear".
             let name = match usage {
                 "/clear chat" | "/swarm auto" => usage,
                 _ => usage.split_whitespace().next().unwrap(),
             };
-            let description = match name {
-                "/help" => "Browse by task · /help WORD to filter · /help all for details",
-                "/permissions" if crate::workspace::preview_only() => {
-                    "Preview only · patch writes locked for this process"
-                }
-                "/apply" if crate::workspace::preview_only() => {
-                    "Disabled in this process · /diff to review"
-                }
-                "/recover" if crate::workspace::preview_only() => {
-                    "Inspect an interrupted edit with status or diff"
-                }
-                _ => description,
+            let description = if name == "/help" {
+                "Browse by task · /help WORD to filter · /help all for details"
+            } else {
+                description
             };
             let aliases = match name {
                 "/quit" => "leave exit",
@@ -146,7 +167,7 @@ fn search(query: &str) -> Vec<&'static Command> {
 
 pub(crate) fn help(query: &str) {
     if query == "all" {
-        println!("{HELP}");
+        println!("{}", reference());
         return;
     }
     print!("{}", guide(query, totemcli::columns(), totemcli::styled()));
