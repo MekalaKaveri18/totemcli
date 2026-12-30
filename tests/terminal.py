@@ -1861,10 +1861,8 @@ print(path.name+" finished")
         ask()
         for text in (b"ok summon agents to review", b"/summon @codex study | @claude review",
                      b"/edit summon agents to fix this"):
-            out = self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request")
             repaint = f"\x1b[{4 + len(text)}C\x1b[?2026l"
-            if repaint.encode() not in out.split(b"Pasted agent request")[-1]:
-                self.wizard(m, b"", repaint)
+            self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request", then=repaint)
             self.assertFalse(self.server.calls)
             self.wizard(m, b"\x1b\x1b", "\x1b[4C\x1b[?2026l")
         self.assertIn("No parallel jobs", ask("/jobs"))
@@ -4989,11 +4987,26 @@ else:
         self.assertNotIn("balanced", str(payload))
         self.quit(master, proc)
 
-    def wizard(self, master, send, marker):
-        os.write(master, send)
+    def test_wizard_keeps_redraw_split_after_warning(self):
+        from unittest.mock import patch
+
+        end = b"\x1b[?2026l"
+        repaint = b"\x1b[30C" + end
+        # An earlier redraw must not satisfy the one after the paste warning.
+        chunks = [repaint + b"Pasted agent ", b"request\r\n\x1b[30C", end]
+        with patch.object(select, "select", return_value=([7], [], [])), \
+             patch.object(os, "read", side_effect=chunks):
+            output = self.wizard(7, b"", "Pasted agent request", then=repaint.decode())
+        self.assertEqual(output, b"".join(chunks))
+
+    def wizard(self, master, send, marker, *, then=""):
+        if send:
+            os.write(master, send)
         output = b""
         deadline = time.monotonic() + 4
-        while marker.encode() not in output:
+        first, second = marker.encode(), then.encode()
+        # Keep the partial repaint when a single PTY read includes both markers.
+        while first not in output or (second and second not in output.rpartition(first)[2]):
             self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
             chunk = os.read(master, 8192)
             self.assertTrue(chunk, f"Terminal closed before {marker}: {output[-350:]!r}")
